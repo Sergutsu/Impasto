@@ -64,11 +64,11 @@ export default function Toolbar(props: ToolbarProps) {
           onClick={props.onToggleSampleMode}
           className={props.sampleMode === 'timer' ? 'active' : ''}
           disabled={props.mode !== 'reference'}
-          title="Reference mode only"
+          title="Reference mode only — re-samples live during the stroke"
         >
-          Timer sample · {props.timerDuration}ms
+          Timer (live) · {props.timerDuration}ms
         </button>
-        <label className="inline">
+        <label className="inline" title="Sample pulse duration">
           <input
             type="range"
             min={200}

@@ -28,9 +28,10 @@ const ASPECT = 16 / 9;
 const PAINT_H = Math.round(PAINT_W / ASPECT);
 
 interface Stroke {
-  color: string;
   opacity: number;
-  points: { x: number; y: number }[];
+  angle: number; // stroke direction (radians), updates as the stroke moves
+  heightStamp: number; // index into the precomputed height stamps
+  points: { x: number; y: number; color: string }[];
 }
 
 interface SampledColor {
@@ -64,11 +65,14 @@ function drawImageLetterbox(ctx: CanvasRenderingContext2D, img: HTMLImageElement
  *  - background: MeshBasicMaterial with the reference image (or white in casual).
  *  - painting:   ShaderMaterial that fakes 3D impasto relief from a height field.
  *
- * Paint is deposited as soft bristle stamps onto a colour canvas and an
+ * Paint is deposited as textured bristle stamps onto a colour canvas and an
  * additive height canvas, both wrapped in CanvasTextures consumed by the shader.
+ * Each stroke gets its own height-stamp pattern and its bristle grooves are
+ * rotated to align with the stroke direction, so strokes look distinct and
+ * textured instead of uniform.
  *
- * Pointer -> canvas mapping uses raycasting against the paint plane, so it is
- * correct even when the camera letterboxes the plane into the viewport.
+ * Pointer -> canvas coordinates use raycasting against the paint plane, so they
+ * are correct even when the camera letterboxes the plane into the viewport.
  */
 const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -99,22 +103,22 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
   const drawingRef = useRef(false);
   const waitingRef = useRef(false);
   const lastPosRef = useRef<{ x: number; y: number } | null>(null);
-  const strokeColorRef = useRef<string>('#000000');
-  const timerIdRef = useRef<number | null>(null);
-  const timerPosRef = useRef<{ clientX: number; clientY: number; canvas: { x: number; y: number } } | null>(null);
+  const timerPosRef = useRef<{ clientX: number; clientY: number } | null>(null);
   const ringElRef = useRef<HTMLDivElement | null>(null);
   const needsRenderRef = useRef(true);
+  const lastSampledColorRef = useRef<string>('');
 
   // Brush assets
   const brushBaseRef = useRef<HTMLCanvasElement | null>(null);
-  const heightBaseRef = useRef<HTMLCanvasElement | null>(null);
+  const heightStampsRef = useRef<HTMLCanvasElement[]>([]);
   const tintCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
 
   // ---------- init ----------
   useEffect(() => {
     const container = containerRef.current!;
     brushBaseRef.current = createBrushBase();
-    heightBaseRef.current = createHeightBase();
+    // Precompute several height-stamp patterns so each stroke gets its own texture.
+    heightStampsRef.current = [0, 1, 2, 3, 4].map((s) => createHeightBase(256, s));
 
     // Offscreen painting canvases.
     const colorCanvas = document.createElement('canvas');
@@ -182,9 +186,9 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
         uColorTex: { value: colorTex },
         uHeightTex: { value: heightTex },
         uTexelSize: { value: new THREE.Vector2(1 / PAINT_W, 1 / PAINT_H) },
-        uHeightStrength: { value: 6.0 },
-        uShininess: { value: 24.0 },
-        uAmbient: { value: 0.55 },
+        uHeightStrength: { value: 8.0 },
+        uShininess: { value: 22.0 },
+        uAmbient: { value: 0.5 },
         uLightDir: { value: new THREE.Vector3(-0.6, 0.7, 1.0) },
         uLightColor: { value: new THREE.Color('#fff6e0') },
       },
@@ -193,7 +197,7 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
     scene.add(paintMesh);
     paintMeshRef.current = paintMesh;
 
-    // Timer charge ring overlay.
+    // Timer/sampling ring overlay.
     const ring = document.createElement('div');
     ring.className = 'sample-ring';
     ring.style.display = 'none';
@@ -226,6 +230,13 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       return { color: `rgb(${d[0]},${d[1]},${d[2]})`, alpha: d[3] / 255 };
     };
 
+    const notifySampled = (color: string) => {
+      if (color !== lastSampledColorRef.current) {
+        lastSampledColorRef.current = color;
+        propsRef.current.onColorSampled(color);
+      }
+    };
+
     const getTinted = (color: string): HTMLCanvasElement => {
       let t = tintCacheRef.current.get(color);
       if (!t) {
@@ -238,53 +249,107 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       return t;
     };
 
-    const paintAt = (x: number, y: number, color: string, opacity: number) => {
+    /** Deposit one rotated, textured stamp onto both canvases. */
+    const paintAt = (
+      x: number,
+      y: number,
+      color: string,
+      opacity: number,
+      angle: number,
+      heightStamp: HTMLCanvasElement,
+    ) => {
       const cctx = colorCanvas.getContext('2d')!;
       const hctx = heightCanvas.getContext('2d')!;
       const tinted = getTinted(color);
       const size = propsRef.current.brushSize;
       const half = size / 2;
 
+      cctx.save();
+      cctx.translate(x, y);
+      cctx.rotate(angle);
       cctx.globalAlpha = opacity;
-      cctx.drawImage(tinted, x - half, y - half, size, size);
+      cctx.drawImage(tinted, -half, -half, size, size);
+      cctx.restore();
 
+      hctx.save();
+      hctx.translate(x, y);
+      hctx.rotate(angle);
       hctx.globalCompositeOperation = 'lighter';
-      hctx.globalAlpha = 0.15 * opacity;
-      hctx.drawImage(heightBaseRef.current!, x - half, y - half, size, size);
+      hctx.globalAlpha = 0.18 * opacity;
+      hctx.drawImage(heightStamp, -half, -half, size, size);
       hctx.globalCompositeOperation = 'source-over';
+      hctx.restore();
 
       needsRenderRef.current = true;
     };
 
+    /** Interpolate stamps along a segment. `getColor` supplies the color per stamp. */
     const strokeSegment = (
       from: { x: number; y: number },
       to: { x: number; y: number },
-      color: string,
       opacity: number,
+      getColor: (x: number, y: number) => string,
+      angle: number,
+      heightStamp: HTMLCanvasElement,
     ) => {
       const spacing = Math.max(1, propsRef.current.brushSize * 0.15);
       const dist = Math.hypot(to.x - from.x, to.y - from.y);
       const steps = Math.max(1, Math.ceil(dist / spacing));
       for (let i = 1; i <= steps; i++) {
         const t = i / steps;
-        paintAt(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t, color, opacity);
+        const x = from.x + (to.x - from.x) * t;
+        const y = from.y + (to.y - from.y) * t;
+        paintAt(x, y, getColor(x, y), opacity, angle, heightStamp);
       }
     };
 
-    const beginStrokeAt = (p: { x: number; y: number }, color: string, opacity: number) => {
+    const beginStrokeAt = (
+      p: { x: number; y: number },
+      color: string,
+      opacity: number,
+      live: boolean,
+    ) => {
       drawingRef.current = true;
       lastPosRef.current = p;
-      currentStrokeRef.current = { color, opacity, points: [{ x: p.x, y: p.y }] };
-      paintAt(p.x, p.y, color, opacity);
+      const heightStamp = heightStampsRef.current[
+        Math.floor(Math.random() * heightStampsRef.current.length)
+      ];
+      currentStrokeRef.current = {
+        opacity,
+        angle: 0,
+        heightStamp: heightStampsRef.current.indexOf(heightStamp),
+        points: [{ x: p.x, y: p.y, color }],
+      };
+      paintAt(p.x, p.y, color, opacity, 0, heightStamp);
+      if (live) showRing(p.x, p.y);
     };
 
     const extendStrokeAt = (p: { x: number; y: number }) => {
       const cur = currentStrokeRef.current;
       if (!cur) return;
       const last = lastPosRef.current;
-      if (last) strokeSegment(last, p, cur.color, cur.opacity);
+      const live = propsRef.current.sampleMode === 'timer';
+
+      if (last) {
+        const angle = Math.atan2(p.y - last.y, p.x - last.x);
+        cur.angle = angle;
+        const heightStamp = heightStampsRef.current[cur.heightStamp];
+        // Timer mode re-samples the colour under the cursor so the stroke can
+        // change colour as you paint. Instant mode keeps the stroke colour.
+        const getColor = live
+          ? (x: number, y: number) => sampleColor(x, y).color
+          : () => cur.points[0].color;
+        strokeSegment(last, p, cur.opacity, getColor, angle, heightStamp);
+        if (live) {
+          const sc = sampleColor(p.x, p.y);
+          notifySampled(sc.color);
+        }
+      }
       lastPosRef.current = p;
-      cur.points.push({ x: p.x, y: p.y });
+      const pointColor = live
+        ? sampleColor(p.x, p.y).color
+        : cur.points[0].color;
+      cur.points.push({ x: p.x, y: p.y, color: pointColor });
     };
 
     const endStroke = () => {
@@ -301,16 +366,12 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       notifyHistory();
     };
 
-    const notifyHistory = () => {
-      propsRef.current.onHistoryChange?.(
-        presentRef.current >= 0,
-        presentRef.current < strokesRef.current.length - 1,
-      );
-    };
-
-    const showRing = (clientX: number, clientY: number) => {
+    const showRing = (cx: number, cy: number) => {
       const ring = ringElRef.current!;
       const rect = renderer.domElement.getBoundingClientRect();
+      // cx/cy are canvas coords; convert back to client coords for the ring.
+      const clientX = (cx / PAINT_W) * rect.width + rect.left;
+      const clientY = ((1 - cy / PAINT_H) * rect.height) + rect.top;
       ring.style.display = 'block';
       ring.style.left = `${clientX - rect.left}px`;
       ring.style.top = `${clientY - rect.top}px`;
@@ -320,17 +381,23 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       ring.classList.add('ring-fill');
     };
 
+    const moveRing = (clientX: number, clientY: number) => {
+      const ring = ringElRef.current!;
+      const rect = renderer.domElement.getBoundingClientRect();
+      ring.style.display = 'block';
+      ring.style.left = `${clientX - rect.left}px`;
+      ring.style.top = `${clientY - rect.top}px`;
+    };
+
     const hideRing = () => {
       if (ringElRef.current) ringElRef.current.style.display = 'none';
     };
 
-    const cancelTimer = () => {
-      if (timerIdRef.current !== null) {
-        clearTimeout(timerIdRef.current);
-        timerIdRef.current = null;
-      }
-      waitingRef.current = false;
-      hideRing();
+    const notifyHistory = () => {
+      propsRef.current.onHistoryChange?.(
+        presentRef.current >= 0,
+        presentRef.current < strokesRef.current.length - 1,
+      );
     };
 
     // ---------- repaint / export ----------
@@ -339,11 +406,15 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       heightCanvas.getContext('2d')!.clearRect(0, 0, PAINT_W, PAINT_H);
       for (let i = 0; i <= presentRef.current; i++) {
         const s = strokesRef.current[i];
+        const heightStamp = heightStampsRef.current[s.heightStamp] ?? heightStampsRef.current[0];
         for (let j = 0; j < s.points.length; j++) {
           if (j === 0) {
-            paintAt(s.points[0].x, s.points[0].y, s.color, s.opacity);
+            paintAt(s.points[0].x, s.points[0].y, s.points[0].color, s.opacity, 0, heightStamp);
           } else {
-            strokeSegment(s.points[j - 1], s.points[j], s.color, s.opacity);
+            const from = s.points[j - 1];
+            const to = s.points[j];
+            const angle = Math.atan2(to.y - from.y, to.x - from.x);
+            strokeSegment(from, to, s.opacity, () => to.color, angle, heightStamp);
           }
         }
       }
@@ -401,51 +472,34 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       const sampleMode = propsRef.current.sampleMode;
 
       if (mode === 'casual') {
-        strokeColorRef.current = propsRef.current.brushColor;
-        beginStrokeAt(p, strokeColorRef.current, propsRef.current.brushOpacity);
+        beginStrokeAt(p, propsRef.current.brushColor, propsRef.current.brushOpacity, false);
         return;
       }
 
       if (sampleMode === 'instant') {
-        // Auto-pick the exact background colour at the stroke start.
+        // Auto-pick the exact background colour at the stroke start; fixed for
+        // the whole stroke.
         const sc = sampleColor(p.x, p.y);
-        strokeColorRef.current = sc.color;
-        propsRef.current.onColorSampled(sc.color);
-        beginStrokeAt(p, sc.color, propsRef.current.brushOpacity * sc.alpha);
+        notifySampled(sc.color);
+        beginStrokeAt(p, sc.color, propsRef.current.brushOpacity * sc.alpha, false);
       } else {
-        // Timer mode: hold to charge, then sample the colour under the cursor
-        // and begin painting with it.
-        waitingRef.current = true;
-        timerPosRef.current = { clientX: e.clientX, clientY: e.clientY, canvas: p };
-        showRing(e.clientX, e.clientY);
-        timerIdRef.current = window.setTimeout(() => {
-          timerIdRef.current = null;
-          waitingRef.current = false;
-          hideRing();
-          const tp = timerPosRef.current;
-          if (!tp) return;
-          const sc = sampleColor(tp.canvas.x, tp.canvas.y);
-          strokeColorRef.current = sc.color;
-          propsRef.current.onColorSampled(sc.color);
-          beginStrokeAt(tp.canvas, sc.color, propsRef.current.brushOpacity * sc.alpha);
-        }, propsRef.current.timerDuration);
+        // Timer mode: sample live so the colour changes during the stroke.
+        const sc = sampleColor(p.x, p.y);
+        notifySampled(sc.color);
+        beginStrokeAt(p, sc.color, propsRef.current.brushOpacity * sc.alpha, true);
       }
     };
 
     const handlePointerMove = (e: PointerEvent) => {
-      if (waitingRef.current) {
-        const p = pointerToCanvas(e.clientX, e.clientY);
-        if (p) timerPosRef.current = { clientX: e.clientX, clientY: e.clientY, canvas: p };
-        showRing(e.clientX, e.clientY);
-      }
       if (drawingRef.current) {
         const p = pointerToCanvas(e.clientX, e.clientY);
         if (p) extendStrokeAt(p);
+        if (propsRef.current.sampleMode === 'timer') moveRing(e.clientX, e.clientY);
       }
     };
 
     const handlePointerUp = () => {
-      cancelTimer();
+      hideRing();
       if (drawingRef.current) endStroke();
     };
 
@@ -530,7 +584,7 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       el.removeEventListener('pointermove', handlePointerMove);
       el.removeEventListener('pointerup', handlePointerUp);
       el.removeEventListener('pointercancel', handlePointerUp);
-      cancelTimer();
+      hideRing();
       renderer.dispose();
       if (el.parentElement) el.parentElement.removeChild(el);
       if (ring.parentElement) ring.parentElement.removeChild(ring);
