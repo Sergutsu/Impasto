@@ -13,35 +13,33 @@ Built with **Vite + React + TypeScript + Three.js (WebGL)**.
 - **Reference‑guided painting** — a transparent **Painting Layer** sits on top.
   By default the brush colour is **auto‑sampled from the background** at the
   cursor, so you start painting with the exact underlying colour.
-- **Two sampling modes** — `Instant` (colour follows the cursor) and `Timer`
-  (colour is re‑sampled on a configurable interval and held).
-- **Casual mode** — toggle off the reference and colour sampling for free
-  painting on a blank canvas with a colour picker (plus the EyeDropper API
-  where supported).
-- **Heavy impasto strokes** — every stroke is deposited as a soft bristle
-  stamp and lit in a custom shader using a height field → normal → raking
-  light + specular. Ridges are bright, grooves are dark.
+- **Two sampling modes** — `Instant` (sample once at the stroke start) and
+  `Timer` (hold to charge, then sample the colour under the cursor).
+- **Casual mode** — hides the background and disables sampling for free painting
+  on a blank white canvas with a colour picker. The painting shader is identical.
+- **Heavy impasto strokes** — every stroke is deposited as a soft bristle stamp
+  and lit in a custom shader using a height field → normal → raking light +
+  specular. Ridges are bright, grooves are dark.
 - **Undo / Redo** via a stroke‑parameter history (no pixel snapshots).
-- **Brush size & opacity** sliders, plus live lighting controls (bump strength,
-  specular, shininess, light angle/height).
-- **Export PNG** — flattens the visible layers (background + painting, with the
-  current reference opacity) and downloads.
-- **Desktop + touch** via Pointer Events, with a live brush‑size cursor.
+- **Brush size & opacity** sliders, plus reference‑opacity control.
+- **Export PNG** — flattens the visible layers (background + painting, at the
+  current reference opacity) at full painting resolution and downloads.
+- **Desktop + touch** via Pointer Events (pointer capture + `touch-action:none`).
 
 ## How the impasto works
 
-Each layer is a `THREE.Mesh`:
+The scene has two `THREE.Mesh` planes:
 
-- **Background** — `MeshBasicMaterial` with the imported image as `map`. It is
-  *not* affected by impasto lighting.
-- **Painting** — a custom `ShaderMaterial` on a plane that sits slightly above
-  the background. It is backed by two offscreen `CanvasTexture`s:
+- **Background** — `MeshBasicMaterial` with the imported image (letterboxed onto
+  a white canvas) as a `CanvasTexture`. Not affected by impasto lighting.
+- **Painting** — a custom `ShaderMaterial` backed by two offscreen
+  `CanvasTexture`s:
   - a **colour canvas** (RGBA paint), and
   - a **height canvas** (grayscale; white = thick paint).
 
-As you drag, the engine deposits soft brush **stamps** (a radial mound with
-carved bristle grooves) onto *both* canvases. The stamps are rotated to align
-the bristle hairs with the stroke direction.
+As you drag, the engine deposits soft brush **stamps** onto *both* canvases.
+The colour canvas uses `source-over` blending; the height canvas uses
+additive (`lighter`) blending so overlapping strokes build up ridges.
 
 The fragment shader reconstructs a surface normal from the height field via a
 finite‑difference gradient, then lights it:
@@ -49,27 +47,29 @@ finite‑difference gradient, then lights it:
 ```glsl
 vec3 N = normalize(vec3(-hx * bump, -hy * bump, 1.0));
 float diff = max(dot(N, lightDir), 0.0);
-// ... raking diffuse + ambient, thin paint darkened ...
-float spec = pow(max(dot(N, halfVector), 0.0), shininess) * specular;
+// raking diffuse + ambient, plus a warm specular sheen
+float spec = pow(max(dot(N, halfVector), 0.0), shininess);
 ```
 
 This produces bright ridges where the surface faces the raking light, dark
 grooves in the bristle indentations, and a specular sheen on the wet paint.
+
+Pointer → canvas coordinates are resolved by **raycasting** against the paint
+plane, so the mapping stays correct even when the plane is letterboxed into
+the viewport — this is what makes colour sampling accurate.
 
 ## Project structure
 
 ```
 src/
   main.tsx                 React entry
-  App.tsx                 UI state, pointer handling, lifecycle
-  styles.css              App styling
-  types.ts                Shared types & defaults
-  shaders/impasto.ts      Vertex + fragment shaders
-  engine/
-    stamps.ts             Procedural brush stamp (mound + bristle grooves)
-    PaintEngine.ts        Colour/height canvases, strokes, undo/redo, sampling
-    ImpastoRenderer.ts    Three.js scene, camera, picking, PNG export
+  App.tsx                 UI state, upload/paste, export, undo/redo wiring
+  App.css                 App styling
+  lib/
+    shaders.ts            Vertex + fragment shaders
+    brushes.ts            Procedural brush / height stamps + tinting
   components/
+    ImpastoCanvas.tsx     Three.js scene, painting engine, pointer handling, export
     Toolbar.tsx           Controls
 test/
   shader-check.mjs        Validates the GLSL (glslang WASM)
@@ -100,9 +100,9 @@ work from any subpath.
 
 ## Notes
 
-- Strokes are stored as parameters (radius + deposit chain) and re‑deposited on
-  undo/redo, so history stays small and resolution‑independent. History is capped
-  at 600 strokes.
-- The painting canvas is capped at a 1600px longest edge to keep memory and
-  stamping responsive.
-- `preserveDrawingBuffer` is enabled so the PNG export is reliable.
+- Strokes are stored as parameters (colour, opacity, sampled point list) and
+  re‑deposited on undo/redo, so history stays small and resolution‑independent.
+- The painting canvas is 2048 × 1152 (16:9) to keep the height field detailed
+  while staying responsive.
+- Export uses a `WebGLRenderTarget` + `readRenderTargetPixels` (no
+  `preserveDrawingBuffer` needed) and flips the rows for a correct PNG.

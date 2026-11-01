@@ -1,70 +1,75 @@
-// Validates the impasto shaders as GLSL ES 1.00 (Three.js ShaderMaterial).
+/**
+ * Headless shader compile check using glslang-wasm.
+ *
+ * Validates that the impasto vertex/fragment shaders (and their Three.js
+ * built-in declarations) compile without errors. Run: `npm run check:shaders`.
+ */
 import { createGlslang } from 'glslang-wasm';
 
+// Three.js declares these in <shader> chunks; they are NOT injected by
+// ShaderMaterial, so we must declare them explicitly for glslang.
 const VERTEX = `
-uniform mat4 projectionMatrix;
-uniform mat4 modelViewMatrix;
-attribute vec3 position;
-attribute vec2 uv;
-varying vec2 vUv;
-void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}
+  uniform mat4 projectionMatrix;
+  uniform mat4 modelViewMatrix;
+  attribute vec3 position;
+  attribute vec2 uv;
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
 `;
 
+// Precision is injected by Three.js at runtime (not in the .ts source), so we
+// add it here for the standalone compile check.
 const FRAGMENT = `
-precision highp float;
-varying vec2 vUv;
-uniform sampler2D uColorTex;
-uniform sampler2D uHeightTex;
-uniform vec2  uHeightTexel;
-uniform vec3  uLightDir;
-uniform vec3  uCameraDir;
-uniform float uBumpStrength;
-uniform float uSpecularStrength;
-uniform float uShininess;
-uniform float uAmbient;
-void main() {
-  vec4 color = texture2D(uColorTex, vUv);
-  float h = texture2D(uHeightTex, vUv).r;
-  float hx = texture2D(uHeightTex, vUv + vec2(uHeightTexel.x, 0.0)).r
-           - texture2D(uHeightTex, vUv - vec2(uHeightTexel.x, 0.0)).r;
-  float hy = texture2D(uHeightTex, vUv + vec2(0.0, uHeightTexel.y)).r
-           - texture2D(uHeightTex, vUv - vec2(0.0, uHeightTexel.y)).r;
-  vec3 N = normalize(vec3(-hx * uBumpStrength, -hy * uBumpStrength, 1.0));
-  vec3 L = normalize(uLightDir);
-  float diff = max(dot(N, L), 0.0);
-  vec3 base = color.rgb;
-  vec3 lit = base * (uAmbient + (1.0 - uAmbient) * diff);
-  lit *= (0.55 + 0.45 * h);
-  vec3 V = normalize(uCameraDir);
-  vec3 H = normalize(L + V);
-  float spec = pow(max(dot(N, H), 0.0), uShininess) * uSpecularStrength;
-  lit += vec3(spec) * color.a;
-  gl_FragColor = vec4(lit, color.a);
-}
+  precision highp float;
+  uniform sampler2D uColorTex;
+  uniform sampler2D uHeightTex;
+  uniform vec2 uTexelSize;
+  uniform float uHeightStrength;
+  uniform float uShininess;
+  uniform float uAmbient;
+  uniform vec3 uLightDir;
+  uniform vec3 uLightColor;
+  varying vec2 vUv;
+  void main() {
+    vec4 color = texture2D(uColorTex, vUv);
+    if (color.a < 0.01) discard;
+    float hL = texture2D(uHeightTex, vUv - vec2(uTexelSize.x, 0.0)).r;
+    float hR = texture2D(uHeightTex, vUv + vec2(uTexelSize.x, 0.0)).r;
+    float hD = texture2D(uHeightTex, vUv - vec2(0.0, uTexelSize.y)).r;
+    float hU = texture2D(uHeightTex, vUv + vec2(0.0, uTexelSize.y)).r;
+    float dX = (hR - hL) * uHeightStrength;
+    float dY = (hU - hD) * uHeightStrength;
+    vec3 N = normalize(vec3(-dX, -dY, 1.0));
+    vec3 L = normalize(uLightDir);
+    vec3 V = vec3(0.0, 0.0, 1.0);
+    vec3 H = normalize(L + V);
+    float diff = max(dot(N, L), 0.0);
+    float spec = pow(max(dot(N, H), 0.0), uShininess);
+    vec3 lit = color.rgb * (uAmbient + diff * 0.9) + uLightColor * spec * 0.5;
+    gl_FragColor = vec4(lit, color.a);
+  }
 `;
 
-const glslang = await createGlslang();
+let failed = false;
 
-async function check(name, source, stage) {
-  const { diagnostics } = await glslang.check(source, {
-    stage,
-    name,
-    defaultVersion: 100,
-  });
-  const errors = diagnostics.filter((d) => d.severity === 'error' || d.severity === 'fatal');
-  const warnings = diagnostics.filter((d) => d.severity === 'warning');
-  console.log(`\n=== ${name} (${stage}) ===`);
-  console.log(`errors: ${errors.length}, warnings: ${warnings.length}`);
-  for (const e of errors) console.log('  ERROR:', e.message);
-  for (const w of warnings.slice(0, 5)) console.log('  warn:', w.message);
-  return errors.length === 0;
+async function check(source, { stage, name }) {
+  const glslang = await createGlslang();
+  const { diagnostics } = await glslang.check(source, { stage, defaultVersion: 100 });
+  const errors = diagnostics.filter((d) => d.severity === 'error');
+  if (errors.length) {
+    failed = true;
+    console.error(`❌ ${name} (${stage}): ${errors.length} error(s)`);
+    for (const d of errors) console.error('  ', d.formattedMessage || d.message);
+  } else {
+    console.log(`✅ ${name} (${stage}): compiled cleanly`);
+  }
 }
 
-const okV = await check('impasto.vert', VERTEX, 'vertex');
-const okF = await check('impasto.frag', FRAGMENT, 'fragment');
+await check(VERTEX, { stage: 'vertex', name: 'impastoVertexShader' });
+await check(FRAGMENT, { stage: 'fragment', name: 'impastoFragmentShader' });
 
-console.log(`\nRESULT: vertex=${okV ? 'OK' : 'FAIL'}, fragment=${okF ? 'OK' : 'FAIL'}`);
-process.exit(okV && okF ? 0 : 1);
+if (failed) process.exit(1);
+console.log('All shaders compiled successfully.');
