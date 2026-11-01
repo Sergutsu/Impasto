@@ -3,7 +3,6 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "Impasto — a tactile oil-painting web app with heavy 3D impasto brush strokes.",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
