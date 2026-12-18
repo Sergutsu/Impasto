@@ -53,12 +53,14 @@ export default function App() {
   const [color, setColor] = useState(DEFAULT_COLOR);
   const [size, setSize] = useState(54);
   const [opacity, setOpacity] = useState(82);
+  const [paintOpacity, setPaintOpacity] = useState(100);
+  const [paintVisible, setPaintVisible] = useState(true);
   const [thickness, setThickness] = useState(68);
   const [wetSheen, setWetSheen] = useState(true);
   const [reference, setReference] = useState<ReferenceImage | null>(null);
   const [referenceOpacity, setReferenceOpacity] = useState(100);
   const [referenceVisible, setReferenceVisible] = useState(true);
-  const [autoSample, setAutoSample] = useState(false);
+  const [autoSample, setAutoSample] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [comparing, setComparing] = useState(false);
   const [canUndo, setCanUndo] = useState(false);
@@ -88,6 +90,7 @@ export default function App() {
     referenceRef.current = next;
     setReference(next);
     setReferenceVisible(true);
+    setAutoSample(Boolean(next));
     setComparing(false);
   }, []);
 
@@ -131,7 +134,7 @@ export default function App() {
       commitReference({ image, src, name: file.name, isObjectUrl: true });
       setTitle(file.name.replace(/\.[^/.]+$/, '') || 'Untitled study');
       setBusy(false);
-      showToast('Reference added. Make it yours.');
+      showToast('Reference layer added. Brush sampling is on.');
     };
     image.onerror = () => {
       URL.revokeObjectURL(src);
@@ -167,7 +170,7 @@ export default function App() {
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast('Exported at 2048 × 1152. Your study is ready to share.');
+      showToast('Exported visible layers at 2048 × 1152.');
     } catch (error) {
       console.error('Export failed', error);
       showToast(error instanceof Error ? error.message : 'Export failed. Please try again.');
@@ -234,13 +237,12 @@ export default function App() {
   const confirmClear = () => {
     impastoRef.current?.clear();
     setClearOpen(false);
-    showToast('A fresh canvas. Your reference is still here.');
+    showToast('Paint layer cleared. Your reference layer is untouched.');
   };
 
   const removeReference = () => {
     commitReference(null);
-    setAutoSample(false);
-    showToast('Reference removed. The blank canvas is yours.');
+    showToast('Reference layer removed. Your paint layer is untouched.');
   };
 
   const handleReferenceVisibility = (visible: boolean) => {
@@ -249,7 +251,23 @@ export default function App() {
     if (!visible) setAutoSample(false);
   };
 
+  const handlePaintVisibility = (visible: boolean) => {
+    setPaintVisible(visible);
+    setComparing(false);
+  };
+
   const hasPaint = canUndo || canRedo;
+  const isSampling = Boolean(autoSample && reference && referenceVisible);
+  const currentToolHint = isSampling && (tool === 'brush' || tool === 'knife')
+    ? 'Drag to paint · Sampling color from the reference layer'
+    : toolHints[tool];
+  const stageLabel = comparing
+    ? 'ORIGINAL REFERENCE LAYER'
+    : !reference
+      ? 'BLANK PAINT LAYER'
+      : isSampling
+        ? 'REFERENCE → PAINT LAYER'
+        : 'INDEPENDENT PAINT LAYER';
 
   return (
     <div className="app-shell">
@@ -270,7 +288,7 @@ export default function App() {
         <div className="header-actions">
           <button className="help-button" onClick={() => setHelpOpen(true)}><HelpCircle size={16} /><span>How it works</span></button>
           <span className="header-divider" />
-          <button className="export-button" onClick={() => void handleExport()} disabled={exportBusy || Boolean(canvasError)}>
+          <button className="export-button" onClick={() => void handleExport()} disabled={exportBusy || Boolean(canvasError)} title="Flatten visible layers and export a PNG">
             {exportBusy ? <LoaderCircle className="spin" size={16} /> : <Download size={16} />}
             <span>{exportBusy ? 'Exporting…' : 'Export PNG'}</span>
           </button>
@@ -283,6 +301,7 @@ export default function App() {
           onToolChange={setTool}
           color={color}
           onColorChange={handleColorChange}
+          sampling={isSampling}
           onUpload={() => fileRef.current?.click()}
           onClear={() => setClearOpen(true)}
           onLoadExample={() => loadExample(true)}
@@ -295,7 +314,8 @@ export default function App() {
           <div className="canvas-toolbar">
             <div className="canvas-heading">
               <span className="layer-mark" />
-              <strong>Canvas</strong>
+              <strong>Paint layer</strong>
+              <span className="active-layer-badge">ACTIVE</span>
               <span className="canvas-dimensions">2048 × 1152</span>
             </div>
             <div className="history-controls">
@@ -305,7 +325,7 @@ export default function App() {
             <div className="view-controls">
               <button
                 className={`compare-button ${comparing ? 'active' : ''}`}
-                disabled={!reference || !referenceVisible}
+                disabled={!reference || !referenceVisible || !paintVisible}
                 onPointerDown={() => setComparing(true)}
                 onPointerUp={() => setComparing(false)}
                 onPointerCancel={() => setComparing(false)}
@@ -333,6 +353,8 @@ export default function App() {
               color={color}
               size={size}
               opacity={opacity}
+              paintOpacity={paintOpacity}
+              paintVisible={paintVisible}
               thickness={thickness}
               brushType={brushType}
               tool={tool}
@@ -365,14 +387,14 @@ export default function App() {
             )}
 
             <div className="stage-topline">
-              <span className="stage-badge"><span />{comparing ? 'ORIGINAL REFERENCE' : reference ? 'REFERENCE STUDY' : 'BLANK CANVAS'}</span>
+              <span className="stage-badge"><span />{stageLabel}</span>
               <span className="stage-edition">OIL / 01</span>
             </div>
 
             {!reference && !busy && !canvasError && (
               <div className="empty-reference-card">
                 <span className="empty-icon"><ImagePlus size={21} /></span>
-                <div><strong>Start with inspiration</strong><p>Add an image to sample its colors, or enjoy the blank canvas.</p></div>
+                <div><strong>Add a reference layer</strong><p>Lock an image underneath your transparent Paint layer and sample its colors as you paint.</p></div>
                 <div className="empty-actions">
                   <button onClick={() => fileRef.current?.click()}><Upload size={14} /> Add image</button>
                   <button onClick={() => loadExample(true)}>Use example <ArrowRight size={13} /></button>
@@ -380,7 +402,7 @@ export default function App() {
               </div>
             )}
 
-            <div className="canvas-hint"><MousePointer2 size={13} /><span>{canvasError ? 'Canvas unavailable in this browser' : busy ? 'Preparing your studio…' : toolHints[tool]}</span></div>
+            <div className="canvas-hint"><MousePointer2 size={13} /><span>{canvasError ? 'Canvas unavailable in this browser' : busy ? 'Preparing your studio…' : currentToolHint}</span></div>
             <span className="stage-corner">16:9&nbsp;&nbsp;·&nbsp;&nbsp;RGB</span>
           </section>
         </main>
@@ -403,6 +425,10 @@ export default function App() {
           onWetSheenChange={setWetSheen}
           onReset={resetBrush}
           onKnife={() => setTool('knife')}
+          paintOpacity={paintOpacity}
+          onPaintOpacityChange={setPaintOpacity}
+          paintVisible={paintVisible}
+          onPaintVisibleChange={handlePaintVisibility}
           reference={reference}
           referenceOpacity={referenceOpacity}
           onReferenceOpacityChange={setReferenceOpacity}
@@ -418,7 +444,7 @@ export default function App() {
       </div>
 
       <footer className="statusbar">
-        <div className="status-ready"><span className={isDrawing ? 'status-dot painting' : 'status-dot'} />{isDrawing ? 'Painting…' : busy ? 'Preparing canvas…' : 'Ready when you are'}</div>
+        <div className="status-ready"><span className={isDrawing ? 'status-dot painting' : 'status-dot'} />{isDrawing ? 'Painting on paint layer…' : busy ? 'Preparing canvas…' : isSampling ? 'Sampling from reference layer' : 'Ready when you are'}</div>
         <div className="status-shortcuts"><span><kbd>B</kbd> Brush</span><span><kbd>K</kbd> Knife</span><span><kbd>E</kbd> Eraser</span><span><kbd>⌘ Z</kbd> Undo</span></div>
         <div className="status-private"><LockKeyhole size={11} /> No account. No uploads. Just paint.</div>
       </footer>
@@ -447,9 +473,9 @@ export default function App() {
         >
           <p className="modal-intro">Impasto is a tactile oil-painting studio that runs entirely in your browser. No account, no uploads—just you and the canvas.</p>
           <div className="help-steps">
-            <div><span>01</span><section><strong>Find your starting point</strong><p>Paint on warm blank paper, add your own reference, or begin with our citrus study. You can also paste an image with Ctrl/⌘ V.</p></section></div>
-            <div><span>02</span><section><strong>Make it tactile</strong><p>Choose a brush, mix a color, and play with flow and impasto. Thick ridges catch the light like real oil paint.</p></section></div>
-            <div><span>03</span><section><strong>Keep the happy accidents</strong><p>Undo freely, hold Compare to revisit the reference, then export a full-resolution PNG when it feels right.</p></section></div>
+            <div><span>01</span><section><strong>Two layers, clearly separate</strong><p>Your reference stays locked on the lower layer. The transparent Paint layer above it holds every impasto stroke. Add or paste an image with Ctrl/⌘ V.</p></section></div>
+            <div><span>02</span><section><strong>Sample, then make it tactile</strong><p>With Sample reference layer on, the brush picks up colors beneath your cursor as you paint. Adjust flow and impasto; choosing a palette color switches to manual mixing.</p></section></div>
+            <div><span>03</span><section><strong>Keep layers independent</strong><p>Hide or fade either layer without changing the other. Hold Compare to reveal the reference, then export to flatten the visible layers into a full-resolution PNG.</p></section></div>
           </div>
           <div className="shortcut-grid">
             <span><kbd>B</kbd> Brush</span><span><kbd>K</kbd> Palette knife</span><span><kbd>E</kbd> Eraser</span><span><kbd>I</kbd> Dropper</span><span><kbd>H</kbd> Pan</span><span><kbd>[ ]</kbd> Brush size</span><span><kbd>⌘ Z</kbd> Undo</span><span><kbd>⌘ S</kbd> Export</span>
@@ -465,7 +491,7 @@ export default function App() {
           className="confirm-modal"
           footer={<><button className="secondary-button" onClick={() => setClearOpen(false)}>Keep painting</button><button className="danger-button" onClick={confirmClear}><Check size={15} /> Clear paint</button></>}
         >
-          <p className="modal-intro">This removes every paint stroke from the canvas. Your reference image and brush settings will stay just as they are.</p>
+          <p className="modal-intro">This removes every stroke from the Paint layer only. Your locked reference layer, layer opacity settings, and brush settings will stay just as they are.</p>
           <div className="clear-note"><Sparkles size={17} /><span>Tip: export your current study first if you want to keep a copy.</span></div>
         </Modal>
       )}

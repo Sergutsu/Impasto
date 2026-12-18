@@ -7,6 +7,8 @@ import {
   EyeOff,
   Hand,
   ImagePlus,
+  Layers3,
+  LockKeyhole,
   Paintbrush,
   Pipette,
   RotateCcw,
@@ -34,6 +36,10 @@ interface BrushPanelProps {
   onWetSheenChange: (value: boolean) => void;
   onReset: () => void;
   onKnife: () => void;
+  paintOpacity: number;
+  onPaintOpacityChange: (value: number) => void;
+  paintVisible: boolean;
+  onPaintVisibleChange: (value: boolean) => void;
   reference: ReferenceImage | null;
   referenceOpacity: number;
   onReferenceOpacityChange: (value: number) => void;
@@ -143,7 +149,7 @@ export default function BrushPanel(props: BrushPanelProps) {
   const strokeWidth = Math.min(28, 11 + size / 10);
 
   return (
-    <aside className="right-sidebar" aria-label="Brush and reference settings">
+    <aside className="right-sidebar" aria-label="Brush and layer settings">
       <div className="panel-title-row">
         <div><SlidersHorizontal size={16} /><h2>Brush studio</h2></div>
         <button className="icon-button subtle" onClick={props.onReset} title="Reset brush settings" aria-label="Reset brush settings">
@@ -216,46 +222,67 @@ export default function BrushPanel(props: BrushPanelProps) {
         />
       </section>
 
-      <section className="panel-section reference-section">
+      <section className="panel-section reference-section layers-section" aria-label="Layers">
         <div className="section-heading">
-          <span>Reference</span>
-          {reference && (
+          <span><Layers3 size={12} /> Layers</span>
+          <span className="section-meta">{reference ? '2 independent layers' : '1 layer'}</span>
+        </div>
+        <div className="layer-stack">
+          <div className={`layer-row paint-layer-row ${props.paintVisible ? '' : 'layer-hidden'}`} data-layer="paint">
+            <span className="layer-thumbnail paint-layer-thumbnail"><Brush size={17} /></span>
+            <div className="layer-copy">
+              <strong>Paint layer</strong>
+              <span><i className="active-layer-dot" />{props.paintVisible ? 'Active · Impasto' : 'Hidden · Impasto'}</span>
+            </div>
             <button
               className="icon-button subtle"
-              onClick={() => props.onReferenceVisibleChange(!props.referenceVisible)}
-              title={props.referenceVisible ? 'Hide reference' : 'Show reference'}
-              aria-label={props.referenceVisible ? 'Hide reference' : 'Show reference'}
+              onClick={() => props.onPaintVisibleChange(!props.paintVisible)}
+              title={props.paintVisible ? 'Hide paint layer' : 'Show paint layer'}
+              aria-label={props.paintVisible ? 'Hide paint layer' : 'Show paint layer'}
             >
-              {props.referenceVisible ? <Eye size={15} /> : <EyeOff size={15} />}
+              {props.paintVisible ? <Eye size={15} /> : <EyeOff size={15} />}
             </button>
+          </div>
+          <RangeControl label="Paint layer opacity" value={props.paintOpacity} min={0} max={100} unit="%" onChange={props.onPaintOpacityChange} />
+
+          {reference ? (
+            <>
+              <div className={`layer-row reference-layer-row ${props.referenceVisible ? '' : 'layer-hidden'}`} data-layer="reference" title={reference.name}>
+                <img className="layer-thumbnail" src={reference.src} alt="Reference layer thumbnail" />
+                <div className="layer-copy">
+                  <strong>Reference layer</strong>
+                  <span><LockKeyhole size={10} /> Locked · Color source</span>
+                </div>
+                <button
+                  className="icon-button subtle"
+                  onClick={() => props.onReferenceVisibleChange(!props.referenceVisible)}
+                  title={props.referenceVisible ? 'Hide reference layer' : 'Show reference layer'}
+                  aria-label={props.referenceVisible ? 'Hide reference layer' : 'Show reference layer'}
+                >
+                  {props.referenceVisible ? <Eye size={15} /> : <EyeOff size={15} />}
+                </button>
+              </div>
+              <RangeControl label="Reference layer opacity" value={props.referenceOpacity} min={0} max={100} unit="%" onChange={props.onReferenceOpacityChange} />
+              <ToggleRow
+                title="Sample reference layer"
+                description="Brush colors follow the image as you paint"
+                checked={props.autoSample}
+                onChange={props.onAutoSampleChange}
+                disabled={!props.referenceVisible}
+                icon={<Pipette size={13} />}
+              />
+              <div className="layer-actions">
+                <button onClick={props.onUpload} disabled={props.busy}><Upload size={12} /> Replace</button>
+                <button onClick={props.onRemoveReference}><Trash2 size={12} /> Remove</button>
+              </div>
+            </>
+          ) : (
+            <div className="reference-empty">
+              <button onClick={props.onUpload} disabled={props.busy}><ImagePlus size={22} /><strong>Add reference layer</strong><span>PNG or JPG · up to 15 MB</span></button>
+              <button className="example-link" onClick={props.onLoadExample}>or load the studio example <ArrowUpRight size={12} /></button>
+            </div>
           )}
         </div>
-        {reference ? (
-          <>
-            <div className="reference-card">
-              <img src={reference.src} alt="Current painting reference" />
-              <div><strong>{reference.name}</strong><span>Local image</span></div>
-              <button className="icon-button subtle" onClick={props.onUpload} disabled={props.busy} title="Replace reference" aria-label="Replace reference">
-                <Upload size={14} />
-              </button>
-            </div>
-            <RangeControl label="Reference opacity" value={props.referenceOpacity} min={0} max={100} unit="%" onChange={props.onReferenceOpacityChange} />
-            <ToggleRow
-              title="Sample as I paint"
-              description="Draw with colors from the image"
-              checked={props.autoSample}
-              onChange={props.onAutoSampleChange}
-              disabled={!props.referenceVisible}
-              icon={<Pipette size={13} />}
-            />
-            <button className="remove-reference" onClick={props.onRemoveReference}><Trash2 size={13} /> Remove reference</button>
-          </>
-        ) : (
-          <div className="reference-empty">
-            <button onClick={props.onUpload} disabled={props.busy}><ImagePlus size={22} /><strong>Add an image</strong><span>PNG or JPG · up to 15 MB</span></button>
-            <button className="example-link" onClick={props.onLoadExample}>or load the studio example <ArrowUpRight size={12} /></button>
-          </div>
-        )}
       </section>
 
       {tool !== 'knife' && (

@@ -16,6 +16,8 @@ interface ImpastoProps {
   color: string;
   size: number;
   opacity: number;
+  paintOpacity: number;
+  paintVisible: boolean;
   thickness: number;
   brushType: BrushType;
   tool: Tool;
@@ -245,12 +247,14 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
         uHeightStrength: { value: 9 },
         uShininess: { value: 24 },
         uSpecStrength: { value: propsRef.current.wetSheen ? 0.42 : 0 },
+        uLayerOpacity: { value: propsRef.current.paintOpacity / 100 },
         uLightDir: { value: new THREE.Vector3(-0.55, 0.75, 1) },
         uLightColor: { value: new THREE.Color('#fff4df') },
       },
     });
     const paintMesh = new THREE.Mesh(planeGeometry, paintMaterial);
     paintMesh.renderOrder = 2;
+    paintMesh.visible = propsRef.current.paintVisible;
     scene.add(paintMesh);
     paintMeshRef.current = paintMesh;
     paintMaterialRef.current = paintMaterial;
@@ -263,6 +267,8 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
 
     const raycaster = new THREE.Raycaster();
     const ndc = new THREE.Vector2();
+    const paintPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+    const hitPoint = new THREE.Vector3();
 
     const pointerToCanvas = (clientX: number, clientY: number): Point | null => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -271,11 +277,11 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
       camera.updateMatrixWorld();
       raycaster.setFromCamera(ndc, camera);
-      const hit = raycaster.intersectObject(paintMesh, false)[0];
-      if (!hit) return null;
+      if (!raycaster.ray.intersectPlane(paintPlane, hitPoint)) return null;
+      if (Math.abs(hitPoint.x) > ASPECT || Math.abs(hitPoint.y) > 1) return null;
       return {
-        x: (hit.point.x / ASPECT + 1) * 0.5 * PAINT_W,
-        y: (1 - hit.point.y) * 0.5 * PAINT_H,
+        x: (hitPoint.x / ASPECT + 1) * 0.5 * PAINT_W,
+        y: (1 - hitPoint.y) * 0.5 * PAINT_H,
       };
     };
 
@@ -300,8 +306,11 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
         ctx.globalAlpha = propsRef.current.referenceOpacity / 100;
         ctx.drawImage(referenceCanvas, x, y, 1, 1, 0, 0, 1, 1);
       }
+      if (propsRef.current.paintVisible) {
+        ctx.globalAlpha = propsRef.current.paintOpacity / 100;
+        ctx.drawImage(colorCanvas, x, y, 1, 1, 0, 0, 1, 1);
+      }
       ctx.globalAlpha = 1;
-      ctx.drawImage(colorCanvas, x, y, 1, 1, 0, 0, 1, 1);
       const data = ctx.getImageData(0, 0, 1, 1).data;
       return rgbToHex(data[0], data[1], data[2]);
     };
@@ -599,6 +608,10 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
         return;
       }
 
+      if (!propsRef.current.paintVisible) {
+        propsRef.current.onNotice('The paint layer is hidden. Show it in Layers to keep painting.');
+        return;
+      }
       renderer.domElement.setPointerCapture(event.pointerId);
       activePointerRef.current = event.pointerId;
       beginStroke(point);
@@ -616,6 +629,13 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
         camera.updateMatrixWorld();
         needsRenderRef.current = true;
         return;
+      }
+      if (!drawingRef.current && !panRef.current) {
+        const current = propsRef.current;
+        if (current.autoSample && current.reference && current.referenceVisible && (current.tool === 'brush' || current.tool === 'knife')) {
+          const hoverPoint = pointerToCanvas(event.clientX, event.clientY);
+          if (hoverPoint) notifySampled(sampleReference(hoverPoint));
+        }
       }
       if (!drawingRef.current || activePointerRef.current !== event.pointerId) return;
       const coalesced = event.getCoalescedEvents?.() ?? [];
@@ -707,7 +727,8 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       camera.lookAt(0, 0, 0);
       camera.updateProjectionMatrix();
       camera.updateMatrixWorld();
-      paintMesh.visible = true;
+      // Compare is a temporary view only; export flattens the actual layer state.
+      paintMesh.visible = propsRef.current.paintVisible;
 
       const target = new THREE.WebGLRenderTarget(PAINT_W, PAINT_H, {
         colorSpace: THREE.SRGBColorSpace,
@@ -752,6 +773,11 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
         drawImageContain(referenceCanvas, reference?.image ?? null);
         referenceTexture.needsUpdate = true;
         referenceMesh.visible = Boolean(reference) && propsRef.current.referenceVisible;
+        lastSampledColorRef.current = '';
+        if (reference && propsRef.current.autoSample && propsRef.current.referenceVisible) {
+          // Give the brush a meaningful starting color before the first pointer move.
+          notifySampled(sampleReference({ x: PAINT_W / 2, y: PAINT_H / 2 }));
+        }
         needsRenderRef.current = true;
       },
       exportPNG,
@@ -808,6 +834,10 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
   }, []);
 
   useEffect(() => {
+    lastSampledColorRef.current = '';
+  }, [props.autoSample]);
+
+  useEffect(() => {
     apiRef.current?.setReference(props.reference);
   }, [props.reference]);
 
@@ -821,9 +851,18 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
   }, [props.reference, props.referenceOpacity, props.referenceVisible]);
 
   useEffect(() => {
-    if (paintMeshRef.current) paintMeshRef.current.visible = !props.comparing;
+    if (paintMeshRef.current) {
+      paintMeshRef.current.visible = props.paintVisible && !props.comparing;
+    }
     needsRenderRef.current = true;
-  }, [props.comparing]);
+  }, [props.comparing, props.paintVisible]);
+
+  useEffect(() => {
+    if (paintMaterialRef.current) {
+      paintMaterialRef.current.uniforms.uLayerOpacity.value = props.paintOpacity / 100;
+    }
+    needsRenderRef.current = true;
+  }, [props.paintOpacity]);
 
   useEffect(() => {
     if (paintMaterialRef.current) {

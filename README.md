@@ -6,15 +6,16 @@ The interface is a quiet, editorial workspace: essential tools and an earthy pal
 
 ## Features
 
+- **Two independent layers** — a locked reference layer below and a transparent Paint layer above, with separate visibility and opacity controls. Clearing or hiding one layer never alters the other.
 - **Five real tools** — oil brush (`B`), palette knife (`K`), eraser (`E`), color dropper (`I`), and pan (`H`).
 - **Three brush shapes** — flat, round, and fan, plus a dedicated palette-knife stamp.
 - **Tactile paint controls** — size, paint flow, impasto thickness, and wet sheen.
 - **Stroke-safe history** — every stroke stores its own settings and stamp points, so undo/redo does not change earlier strokes when you adjust the brush.
 - **Smooth relief compositing** — stamps within a stroke are merged before that stroke builds on earlier paint, avoiding artificial beads and crosshatch artifacts.
-- **Reference workflow** — upload an image, paste from the clipboard (`Ctrl/⌘+V`), adjust opacity, hide/show it, hold **Compare**, or sample its colors while painting.
+- **Reference-to-paint workflow** — upload or paste an image (`Ctrl/⌘+V`) into the locked reference layer. **Sample reference layer** is enabled by default, so the impasto brush reads colors directly from that layer as you paint. Choosing a manual color turns sampling off.
 - **Color tools** — custom color input, curated palette, Alt-click sampling, and composite-canvas dropper.
 - **Canvas navigation** — zoom buttons, `Ctrl/⌘ + scroll`, pan, and one-click fit/center.
-- **Full-resolution export** — download a correctly oriented **2048 × 1152 PNG**, named after the artwork title (`Ctrl/⌘+S`).
+- **Full-resolution export** — flatten the visible layer stack into a correctly oriented **2048 × 1152 PNG**, named after the artwork title (`Ctrl/⌘+S`). Layer visibility and opacity are respected.
 - **Responsive and accessible** — touch-friendly pointer input, mobile color controls, keyboard shortcuts, focus-trapped dialogs, and reduced-motion support.
 - **Private by design** — images and artwork never leave the browser. There is no account, backend, analytics, or upload service.
 
@@ -74,7 +75,9 @@ test/
 
 ## How the impasto works
 
-The scene contains a paper plane, an optional reference plane, and a transparent painting plane. Color is deposited into a 2D canvas while a matched height canvas records paint relief. The fragment shader samples neighboring heights, reconstructs a surface normal, and applies directional diffuse light, ridge shading, and a Blinn–Phong wet sheen.
+The scene contains a paper plane, an optional locked reference plane, and a separate transparent painting plane above it. Color is deposited only into the painting layer's 2D canvas while a matched height canvas records paint relief. The fragment shader samples neighboring heights, reconstructs a surface normal, and applies directional diffuse light, ridge shading, and a Blinn–Phong wet sheen. Paint-layer opacity is applied independently in the shader.
+
+With **Sample reference layer** enabled, the displayed color follows the reference beneath the cursor and each brush stamp reads the raw reference canvas beneath its position; it does not sample existing paint or the flattened composite. New color and height marks go only into the Paint layer. The separate dropper tool samples the visible composite, respecting both layers' visibility and opacity.
 
 Each active stroke has its own height surface. Overlapping stamps use max blending inside that surface; the finished stroke is composited into the accumulated height field once. This gives smooth strokes while still allowing separate layers of paint to build thickness. Erasing participates in the same stroke-history model.
 

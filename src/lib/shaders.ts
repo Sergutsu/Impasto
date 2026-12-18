@@ -14,6 +14,7 @@ export const impastoFragmentShader = /* glsl */ `
   uniform float uHeightStrength;
   uniform float uShininess;
   uniform float uSpecStrength;
+  uniform float uLayerOpacity;
   uniform vec3 uLightDir;
   uniform vec3 uLightColor;
 
@@ -44,7 +45,7 @@ export const impastoFragmentShader = /* glsl */ `
     float illumination = 0.7 + diffuse * 0.38 + ridge;
 
     vec3 lit = paint.rgb * illumination + uLightColor * specular * uSpecStrength;
-    gl_FragColor = vec4(lit, paint.a);
+    gl_FragColor = vec4(lit, paint.a * uLayerOpacity);
 
     #include <colorspace_fragment>
   }

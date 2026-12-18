@@ -18,6 +18,7 @@ interface ToolbarProps {
   onToolChange: (tool: Tool) => void;
   color: string;
   onColorChange: (color: string) => void;
+  sampling: boolean;
   onUpload: () => void;
   onClear: () => void;
   onLoadExample: () => void;
@@ -50,6 +51,7 @@ export default function Toolbar({
   onToolChange,
   color,
   onColorChange,
+  sampling,
   onUpload,
   onClear,
   onLoadExample,
@@ -84,9 +86,9 @@ export default function Toolbar({
       <section className="sidebar-section color-section">
         <div className="section-heading">
           <span>Paint color</span>
-          <span className="section-meta">Earth & oil</span>
+          <span className="section-meta">{sampling ? 'From reference' : 'Earth & oil'}</span>
         </div>
-        <label className="current-color" title="Choose a custom paint color">
+        <label className={`current-color ${sampling ? 'sampling' : ''}`} title={sampling ? 'Sampling from the reference layer. Choose a color to switch to manual mixing.' : 'Choose a custom paint color'}>
           <span className="color-well" style={{ backgroundColor: color }}>
             <input
               type="color"
@@ -96,17 +98,17 @@ export default function Toolbar({
             />
           </span>
           <span className="current-color-copy">
-            <span>Custom mix</span>
+            <span>{sampling ? 'Reference sample' : 'Custom mix'}</span>
             <strong>{color.toUpperCase()}</strong>
           </span>
-          <span className="color-edit">Edit</span>
+          <span className="color-edit">{sampling ? 'Auto' : 'Edit'}</span>
         </label>
         <div className="palette-grid" aria-label="Paint color palette">
           {palette.map((swatch) => (
             <button
               key={swatch}
               className={`color-swatch ${color.toLowerCase() === swatch ? 'selected' : ''}`}
-              style={{ '--swatch': swatch } as React.CSSProperties}
+              style={{ '--swatch': swatch } as CSSProperties}
               onClick={() => onColorChange(swatch)}
               aria-label={`Use paint color ${swatch}`}
               aria-pressed={color.toLowerCase() === swatch}
@@ -120,7 +122,7 @@ export default function Toolbar({
         <div className="section-heading"><span>Canvas</span></div>
         <button className="sidebar-action" onClick={onUpload} disabled={busy}>
           <Upload size={16} />
-          <span>{hasReference ? 'Replace reference' : 'Add a reference'}</span>
+          <span>{hasReference ? 'Replace reference layer' : 'Add reference layer'}</span>
         </button>
         {!hasReference && (
           <button className="example-link" onClick={onLoadExample}>
@@ -129,7 +131,7 @@ export default function Toolbar({
         )}
         <button className="sidebar-action muted" onClick={onClear} disabled={!hasPaint}>
           <Trash2 size={16} />
-          <span>Clear paint</span>
+          <span>Clear paint layer</span>
         </button>
       </section>
 
