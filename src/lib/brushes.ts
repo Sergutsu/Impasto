@@ -47,9 +47,9 @@ export function createBrushStamp(type: BrushType, seed: number): BrushStamp {
   height.width = height.height = STAMP_SIZE;
   eraseHeight.width = eraseHeight.height = STAMP_SIZE;
 
-  const colorCtx = color.getContext('2d')!;
-  const heightCtx = height.getContext('2d')!;
-  const eraseCtx = eraseHeight.getContext('2d')!;
+  const colorCtx = color.getContext('2d', { willReadFrequently: true })!;
+  const heightCtx = height.getContext('2d', { willReadFrequently: true })!;
+  const eraseCtx = eraseHeight.getContext('2d', { willReadFrequently: true })!;
   const colorImage = colorCtx.createImageData(STAMP_SIZE, STAMP_SIZE);
   const heightImage = heightCtx.createImageData(STAMP_SIZE, STAMP_SIZE);
   const eraseImage = eraseCtx.createImageData(STAMP_SIZE, STAMP_SIZE);
@@ -96,11 +96,72 @@ export function createBrushStamp(type: BrushType, seed: number): BrushStamp {
   return { color, height, eraseHeight };
 }
 
+export interface BristleSpec {
+  /** Perpendicular offset in brush-size units. */
+  offset: number;
+  /** Along-stroke offset in brush-size units. */
+  along: number;
+  /** Relative bristle width; the renderer multiplies this by size / count. */
+  width: number;
+  /** Relative length of the bristle mark. */
+  length: number;
+  /** Normalized sideways bend at the end of the mark. */
+  bend: number;
+  phase: number;
+  tone: number;
+}
+
+/**
+ * A stable, seeded bristle layout. The same settings and seed produce the same
+ * marks during live painting and history replay; no random state is hidden in
+ * the canvas context.
+ */
+export function getBristleSpecs(
+  type: BrushType,
+  count: number,
+  spread: number,
+  stiffness: number,
+  jitter: number,
+  seed: number,
+): BristleSpec[] {
+  const amount = Math.max(1, Math.min(64, Math.round(count)));
+  const spreadAmount = 0.12 + Math.max(0, Math.min(100, spread)) / 100 * 0.88;
+  const loose = 1 - Math.max(0, Math.min(100, stiffness)) / 100;
+  const rough = Math.max(0, Math.min(100, jitter)) / 100;
+  return Array.from({ length: amount }, (_, index) => {
+    const centered = amount === 1 ? 0 : index / (amount - 1) - 0.5;
+    const randomA = hash(index + 1, 3, seed);
+    const randomB = hash(index + 1, 7, seed + 19);
+    const randomC = hash(index + 1, 11, seed + 41);
+    let offset = centered * 0.96 * spreadAmount;
+    let length = 0.78 + randomA * 0.22;
+    if (type === 'round') {
+      offset *= 0.82;
+      length *= Math.max(0.42, Math.sqrt(Math.max(0.08, 1 - Math.pow(centered * 1.7, 2))));
+    } else if (type === 'fan') {
+      offset *= 0.82 + (centered + 0.5) * 0.42;
+      length *= 0.78 + (centered + 0.5) * 0.34;
+    } else if (type === 'knife') {
+      offset *= 0.58;
+      length = 0.94 + randomA * 0.06;
+    }
+    return {
+      offset: offset + (randomB - 0.5) * rough * 0.075,
+      along: (randomC - 0.5) * rough * 0.22,
+      width: 0.52 + randomB * 0.94,
+      length,
+      bend: (randomA - 0.5) * loose * 0.22 + (randomC - 0.5) * rough * 0.08,
+      phase: randomC * Math.PI * 2,
+      tone: randomA,
+    };
+  });
+}
+
 export function tintBrush(base: HTMLCanvasElement, color: string): HTMLCanvasElement {
   const tinted = document.createElement('canvas');
   tinted.width = base.width;
   tinted.height = base.height;
-  const ctx = tinted.getContext('2d')!;
+  const ctx = tinted.getContext('2d', { willReadFrequently: true })!;
   ctx.drawImage(base, 0, 0);
   ctx.globalCompositeOperation = 'source-in';
   ctx.fillStyle = color;

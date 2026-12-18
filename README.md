@@ -1,23 +1,26 @@
 # Impasto — tactile oil painting in your browser
 
-Impasto is a complete, responsive oil-painting studio built with **React, TypeScript, Vite, and Three.js**. Paint over a reference or on warm blank paper with textured brushes, a palette knife, and a soft eraser. A custom WebGL shader turns a paint-height field into tactile ridges, grooves, and wet-oil highlights.
+Impasto is a complete oil-painting studio built with **React, TypeScript, Vite, and Three.js**. Paint over a reference or on warm blank paper with selectable impasto deposition models, a palette knife, and a soft eraser. A custom WebGL shader turns an independent paint-height field into tactile ridges, grooves, cavity shading, and wet-oil highlights.
 
-The interface is a quiet, editorial workspace: essential tools and an earthy palette on the left, the canvas in the center, and live brush/reference controls on the right. A built-in citrus still life makes the studio useful immediately.
+The workspace is a fixed, canvas-only viewport. The project bar, tool rail, paint lab, history/view controls, dialogs, and notifications all float above it. Brush, Surface, and Layers tabs use accordions on larger screens and compact pagers on short screens; Help does the same. Controls and dialog actions remain reachable **without document, panel, or dialog scrolling**, including phone and short-screen layouts.
 
 ## Features
 
-- **Two independent layers** — a locked reference layer below and a transparent Paint layer above, with separate visibility and opacity controls. Clearing or hiding one layer never alters the other.
+- **Two independent layers** — a locked Reference layer below and a transparent Paint layer above, with separate visibility and opacity controls. Clearing or hiding one layer never alters the other.
 - **Five real tools** — oil brush (`B`), palette knife (`K`), eraser (`E`), color dropper (`I`), and pan (`H`).
-- **Three brush shapes** — flat, round, and fan, plus a dedicated palette-knife stamp.
-- **Tactile paint controls** — size, paint flow, impasto thickness, and wet sheen.
-- **Stroke-safe history** — every stroke stores its own settings and stamp points, so undo/redo does not change earlier strokes when you adjust the brush.
-- **Smooth relief compositing** — stamps within a stroke are merged before that stroke builds on earlier paint, avoiding artificial beads and crosshatch artifacts.
-- **Reference-to-paint workflow** — upload or paste an image (`Ctrl/⌘+V`) into the locked reference layer. **Sample reference layer** is enabled by default, so the impasto brush reads colors directly from that layer as you paint. Choosing a manual color turns sampling off.
+- **Four brush shapes** — flat, round, fan, and knife, with four editable starting presets: Loaded flat, Dry fan, Wet blend, and Palette knife.
+- **Three deposition models**:
+  - **Stamp** — fast procedural color/height stamps with finite load, pickup, pressure, and relief.
+  - **Bristle** — deterministic individual hairs with count, spread, stiffness, jitter, per-bristle paint load, dry-out breakup, wet pickup, and color variation.
+  - **Fluid** — bounded wet pigment compositing with subtractive-style pickup and conservative height leveling.
+- **Deep brush controls** — size, flow, impasto, bristle count (1–64), spread, stiffness, jitter, paint load, dry out, wet pickup, leveling, pressure sensitivity, and color variation.
+- **Live Surface lab** — relief, gloss, roughness, cavity shading, canvas tooth, light angle/elevation, central-difference or 3×3 Sobel normals, and Blinn or GGX specular response. Surface changes relight existing paint without rewriting stroke history.
+- **Stroke-safe history** — deposition settings, seed, pressure, and per-stamp bristle state are recorded with every stroke. Undo/redo replays the same marks deterministically.
+- **Reference-to-paint workflow** — upload or paste an image (`Ctrl/⌘+V`) into the locked Reference layer. **Sample reference layer** is enabled by default, so brush colors follow that layer as you paint. Choosing a manual color turns sampling off.
 - **Color tools** — custom color input, curated palette, Alt-click sampling, and composite-canvas dropper.
 - **Canvas navigation** — zoom buttons, `Ctrl/⌘ + scroll`, pan, and one-click fit/center.
 - **Full-resolution export** — flatten the visible layer stack into a correctly oriented **2048 × 1152 PNG**, named after the artwork title (`Ctrl/⌘+S`). Layer visibility and opacity are respected.
-- **Responsive and accessible** — touch-friendly pointer input, mobile color controls, keyboard shortcuts, focus-trapped dialogs, and reduced-motion support.
-- **Private by design** — images and artwork never leave the browser. There is no account, backend, analytics, or upload service.
+- **Accessible and private** — touch-friendly pointer input, keyboard shortcuts, focus-trapped dialogs, reduced-motion support, and no account, backend, analytics, or upload service.
 
 Artwork is **session-based**, not automatically persisted. Export a PNG to keep your work; reloading starts a fresh studio session.
 
@@ -55,16 +58,18 @@ The repository includes `.github/workflows/deploy.yml`. It runs tests, builds `d
 ```text
 src/
   App.tsx                    Studio state, upload/paste, shortcuts, export, dialogs
-  App.css                    Responsive editorial UI and animation
-  types.ts                   Shared tool, brush, and reference types
+  App.css                    Fixed canvas and floating responsive controls
+  types.ts                   Shared tool, brush, surface, and reference types
   components/
-    ImpastoCanvas.tsx        WebGL scene, stroke engine, history, navigation, export
-    Toolbar.tsx              Tool and color sidebar
-    BrushPanel.tsx           Live preview, brush settings, reference controls
-    Modal.tsx                Accessible dialog primitive
+    ImpastoCanvas.tsx        WebGL scene, deposition engines, history, navigation, export
+    Toolbar.tsx              Floating tool and color rail
+    BrushPanel.tsx           Floating Brush/Surface/Layers paint lab and compact pager
+    HelpContent.tsx          Full and paged zero-scroll Help content
+    Modal.tsx                Accessible, focus-trapped dialog primitive
   lib/
-    brushes.ts               Procedural color, height, and eraser stamps
-    shaders.ts               Height-field lighting and wet-sheen GLSL
+    brushes.ts               Procedural stamps and seeded bristle layouts
+    presets.ts               Editable artist starting points
+    shaders.ts               Height-field normals, canvas tooth, and lighting GLSL
   main.tsx                   React entry and locally bundled fonts
 public/
   favicon.svg
@@ -75,10 +80,21 @@ test/
 
 ## How the impasto works
 
-The scene contains a paper plane, an optional locked reference plane, and a separate transparent painting plane above it. Color is deposited only into the painting layer's 2D canvas while a matched height canvas records paint relief. The fragment shader samples neighboring heights, reconstructs a surface normal, and applies directional diffuse light, ridge shading, and a Blinn–Phong wet sheen. Paint-layer opacity is applied independently in the shader.
+The scene contains a paper plane, an optional locked Reference plane, and a separate transparent painting plane above it. Color is deposited only into the Paint layer's full-resolution 2D canvas while a matched height canvas records relief. The fragment shader reconstructs normals from neighboring heights and applies directional diffuse light, cavity shading, woven micro-normals, and selectable specular lighting. Paint-layer opacity is applied independently in the shader.
 
-With **Sample reference layer** enabled, the displayed color follows the reference beneath the cursor and each brush stamp reads the raw reference canvas beneath its position; it does not sample existing paint or the flattened composite. New color and height marks go only into the Paint layer. The separate dropper tool samples the visible composite, respecting both layers' visibility and opacity.
+With **Sample reference layer** enabled, the displayed color follows the Reference beneath the cursor and brush marks read that layer rather than the flattened composite. A cached half-resolution reference is used for continuous bristle sampling to avoid expensive full-canvas readbacks. The separate dropper samples the visible composite, respecting both layers' visibility and opacity.
 
-Each active stroke has its own height surface. Overlapping stamps use max blending inside that surface; the finished stroke is composited into the accumulated height field once. This gives smooth strokes while still allowing separate layers of paint to build thickness. Erasing participates in the same stroke-history model.
+Each active stroke has its own height surface. Stamp and Fluid marks build that surface before the finished stroke is composited into the accumulated field; Bristle marks use seeded individual paths. Fluid leveling exchanges height between neighboring texels with pairwise flux in a bounded region, conserving height in the interior rather than simply blurring color. Erasing participates in the same stroke-history model.
 
-Pointer coordinates are raycast onto the paint plane, so sampling and painting remain aligned during zoom and pan. Export temporarily fits the camera to the full paint plane, reads a WebGL render target, flips its rows, and creates a PNG—without requiring `preserveDrawingBuffer`.
+Interactive presentation uses 1024 × 576 color/height textures and coalesced frames to avoid uploading two full-resolution canvases for every pointer event. Export temporarily binds the untouched 2048 × 1152 textures, fits the camera to the full paint plane, reads a WebGL render target, flips its rows, and creates a PNG—without requiring `preserveDrawingBuffer`.
+
+### Research basis and scope
+
+The implementation is a browser-feasible synthesis of height-field painting and bristle/deposition techniques, not a claim of full physical fluid or spectral pigment simulation:
+
+- Baxter, Wendt, and Lin's [IMPaSTo paper](https://gamma.cs.unc.edu/IMPASTO/publications/Baxter-IMPaSTo_Web-NPAR04.pdf) — pigment/volume height fields, wet/dry layers, canvas height, and conservative advection.
+- Stuyck et al.'s [real-time thick paint overview](https://graphics.cs.kuleuven.be/publications/SD2016RTOPOMH/SD2016RTOPOMH_paper.pdf) — viscosity, multi-layer pigment, and brush stamping as a practical real-time model.
+- Hertzmann's [Fast Paint Texture](https://lacuna.tiptreesystems.com/work/fast-paint-texture/wrk_f174c48e744e8a0f9f0ae02caa8442e2) — separate color/height composition, derivative normals, and relighting.
+- NVIDIA's [Wetbrush overview](https://developer.nvidia.com/blog/gpu-based-3d-painting-simulation/) — bristle-level interactions and hybrid particle/density representations as a more expensive research direction.
+
+True mesh displacement, shallow-water fluid dynamics, spectral Kubelka–Munk pigment simulation, and CUDA-style bristle fluid simulation are intentionally not represented as implemented here. The Surface lab is a 2.5D height-field approximation; Fluid uses a small subtractive color approximation and bounded height diffusion.

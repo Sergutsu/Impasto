@@ -1,8 +1,19 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import * as THREE from 'three';
-import { createBrushStamp, tintBrush, type BrushStamp } from '../lib/brushes';
+import {
+  createBrushStamp,
+  getBristleSpecs,
+  tintBrush,
+  type BristleSpec,
+  type BrushStamp,
+} from '../lib/brushes';
 import { impastoFragmentShader, impastoVertexShader } from '../lib/shaders';
-import type { BrushType, ReferenceImage, Tool } from '../types';
+import type {
+  AdvancedBrushSettings,
+  BrushType,
+  ReferenceImage,
+  Tool,
+} from '../types';
 
 export interface ImpastoHandle {
   exportPNG: () => Promise<Blob>;
@@ -21,11 +32,11 @@ interface ImpastoProps {
   thickness: number;
   brushType: BrushType;
   tool: Tool;
+  advanced: AdvancedBrushSettings;
   reference: ReferenceImage | null;
   referenceOpacity: number;
   referenceVisible: boolean;
   autoSample: boolean;
-  wetSheen: boolean;
   zoom: number;
   comparing: boolean;
   onColorSampled: (color: string) => void;
@@ -40,11 +51,23 @@ interface InternalHandle extends ImpastoHandle {
   setReference: (reference: ReferenceImage | null) => void;
 }
 
-interface StampPoint {
+interface Point {
   x: number;
   y: number;
+}
+
+interface InputPoint extends Point {
+  pressure: number;
+}
+
+interface StampPoint extends InputPoint {
   color: string;
   angle: number;
+  order: number;
+  scale: number;
+  load: number;
+  bristleLoads?: number[];
+  bristleColors?: string[];
 }
 
 interface Stroke {
@@ -54,23 +77,90 @@ interface Stroke {
   size: number;
   opacity: number;
   thickness: number;
+  advanced: AdvancedBrushSettings;
   seed: number;
   points: StampPoint[];
+  bounds?: Bounds;
 }
 
-interface Point {
+interface Bounds {
   x: number;
   y: number;
+  width: number;
+  height: number;
+}
+
+interface BristleGeometry {
+  offset: number;
+  along: number;
+  length: number;
+  bend: number;
+  width: number;
 }
 
 const PAINT_W = 2048;
 const PAINT_H = 1152;
+const DISPLAY_W = 1024;
+const DISPLAY_H = 576;
 const ASPECT = PAINT_W / PAINT_H;
 const PAPER = '#f8f3e9';
 const SEEDS_PER_BRUSH = 4;
+const FLUID_TILE = 384;
+
+const clamp = (value: number, min = 0, max = 1) => Math.max(min, Math.min(max, value));
+
+function hash01(x: number, y: number, seed: number) {
+  const value = Math.sin(x * 127.1 + y * 311.7 + seed * 74.7) * 43758.5453123;
+  return value - Math.floor(value);
+}
+
+function hexToRgb(color: string): [number, number, number] {
+  const normalized = color.replace('#', '');
+  const expanded = normalized.length === 3
+    ? normalized.split('').map((character) => character + character).join('')
+    : normalized;
+  const value = Number.parseInt(expanded.slice(0, 6), 16);
+  if (!Number.isFinite(value)) return [201, 111, 74];
+  return [(value >> 16) & 255, (value >> 8) & 255, value & 255];
+}
 
 function rgbToHex(r: number, g: number, b: number) {
-  return `#${[r, g, b].map((value) => value.toString(16).padStart(2, '0')).join('')}`;
+  return `#${[r, g, b].map((value) => Math.round(clamp(value, 0, 255)).toString(16).padStart(2, '0')).join('')}`;
+}
+
+/** A small, browser-friendly subtractive approximation, not a spectral simulation. */
+function mixChannel(a: number, b: number, amount: number) {
+  const t = clamp(amount);
+  const linear = a + (b - a) * t;
+  const subtractive = (a * b) / 255;
+  return linear * (1 - t * 0.28) + subtractive * (t * 0.28);
+}
+
+function mixPigment(a: string, b: string, amount: number) {
+  const first = hexToRgb(a);
+  const second = hexToRgb(b);
+  const t = clamp(amount);
+  return rgbToHex(
+    mixChannel(first[0], second[0], t),
+    mixChannel(first[1], second[1], t),
+    mixChannel(first[2], second[2], t),
+  );
+}
+
+function varyColor(color: string, amount: number, seed: number) {
+  if (amount <= 0) return color;
+  const rgb = hexToRgb(color);
+  const strength = clamp(amount) * 42;
+  return rgbToHex(
+    rgb[0] + (hash01(seed, 1, 17) - 0.5) * strength,
+    rgb[1] + (hash01(seed, 2, 29) - 0.5) * strength,
+    rgb[2] + (hash01(seed, 3, 43) - 0.5) * strength,
+  );
+}
+
+function quantizeColor(color: string) {
+  const rgb = hexToRgb(color);
+  return rgbToHex(...rgb.map((value) => Math.round(value / 16) * 16) as [number, number, number]);
 }
 
 function drawImageContain(canvas: HTMLCanvasElement, image: HTMLImageElement | null) {
@@ -97,6 +187,62 @@ function drawImageContain(canvas: HTMLCanvasElement, image: HTMLImageElement | n
   ctx.drawImage(image, x, y, width, height);
 }
 
+function eventPressure(event: PointerEvent) {
+  // Mouse pointers commonly report 0 or 0.5; pen and touch can report a useful
+  // analog value. A neutral mouse value keeps the default stroke predictable.
+  return clamp(event.pressure > 0 ? event.pressure : 0.5, 0.05, 1);
+}
+
+function localToWorld(point: Point, angle: number, x: number, y: number): Point {
+  const cosine = Math.cos(angle);
+  const sine = Math.sin(angle);
+  return {
+    x: point.x + x * cosine - y * sine,
+    y: point.y + x * sine + y * cosine,
+  };
+}
+
+function bristleGeometry(stroke: Stroke, spec: BristleSpec, point: StampPoint, index: number): BristleGeometry {
+  const settings = stroke.advanced;
+  const size = stroke.size * point.scale;
+  const loose = 1 - settings.stiffness / 100;
+  const rough = settings.jitter / 100;
+  const phase = spec.phase + point.order * 0.37;
+  const drift = Math.sin(phase) * loose * size * 0.035
+    + (hash01(index + 1, point.order + 1, stroke.seed) - 0.5) * rough * size * 0.035;
+  return {
+    offset: spec.offset * size + drift,
+    along: spec.along * size,
+    length: size * spec.length * (0.84 + point.pressure * 0.16),
+    bend: spec.bend * size + Math.sin(phase * 1.7) * loose * size * 0.04,
+    width: Math.max(0.55, size / Math.max(1, settings.bristleCount) * spec.width * 1.35)
+      * (0.72 + point.pressure * 0.28),
+  };
+}
+
+function strokeBounds(stroke: Stroke): Bounds {
+  if (!stroke.points.length) return { x: 0, y: 0, width: 0, height: 0 };
+  let minX = PAINT_W;
+  let minY = PAINT_H;
+  let maxX = 0;
+  let maxY = 0;
+  for (const point of stroke.points) {
+    const radius = stroke.size * point.scale * 0.9 + 10;
+    minX = Math.min(minX, point.x - radius);
+    minY = Math.min(minY, point.y - radius);
+    maxX = Math.max(maxX, point.x + radius);
+    maxY = Math.max(maxY, point.y + radius);
+  }
+  const x = Math.max(0, Math.floor(minX));
+  const y = Math.max(0, Math.floor(minY));
+  return {
+    x,
+    y,
+    width: Math.max(0, Math.min(PAINT_W, Math.ceil(maxX)) - x),
+    height: Math.max(0, Math.min(PAINT_H, Math.ceil(maxY)) - y),
+  };
+}
+
 const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const propsRef = useRef(props);
@@ -108,6 +254,7 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
   const paintMeshRef = useRef<THREE.Mesh | null>(null);
   const paintMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
   const referenceCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const referenceSampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const colorCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const heightCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const needsRenderRef = useRef(true);
@@ -115,6 +262,7 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
   const cursorRef = useRef<HTMLDivElement | null>(null);
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const heightComposeDirtyRef = useRef(false);
+  const surfaceUpdateRef = useRef<(() => void) | null>(null);
 
   const stampBookRef = useRef<Record<BrushType, BrushStamp[]>>({
     flat: [],
@@ -124,12 +272,13 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
   });
   const tintCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const strokeHeightStampsRef = useRef<WeakMap<Stroke, HTMLCanvasElement>>(new WeakMap());
+  const bristleSpecsRef = useRef<WeakMap<Stroke, BristleSpec[]>>(new WeakMap());
   const strokesRef = useRef<Stroke[]>([]);
   const presentRef = useRef(-1);
   const currentStrokeRef = useRef<Stroke | null>(null);
   const drawingRef = useRef(false);
   const activePointerRef = useRef<number | null>(null);
-  const lastPositionRef = useRef<Point | null>(null);
+  const lastPositionRef = useRef<InputPoint | null>(null);
   const lastSampledColorRef = useRef('');
   const panRef = useRef<{
     pointerId: number;
@@ -146,16 +295,38 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
     const completedHeightCanvas = document.createElement('canvas');
     const strokeHeightCanvas = document.createElement('canvas');
     const referenceCanvas = document.createElement('canvas');
+    const referenceSampleCanvas = document.createElement('canvas');
+    const paintSampleCanvas = document.createElement('canvas');
     const sampleCanvas = document.createElement('canvas');
+    const fluidBaseCanvas = document.createElement('canvas');
+    const fluidMaskCanvas = document.createElement('canvas');
     for (const canvas of [colorCanvas, heightCanvas, completedHeightCanvas, strokeHeightCanvas, referenceCanvas]) {
       canvas.width = PAINT_W;
       canvas.height = PAINT_H;
     }
+    for (const canvas of [fluidBaseCanvas, fluidMaskCanvas]) {
+      canvas.width = FLUID_TILE;
+      canvas.height = FLUID_TILE;
+    }
+    referenceSampleCanvas.width = 512;
+    referenceSampleCanvas.height = 288;
+    paintSampleCanvas.width = 256;
+    paintSampleCanvas.height = 144;
     sampleCanvas.width = sampleCanvas.height = 1;
     colorCanvasRef.current = colorCanvas;
     heightCanvasRef.current = heightCanvas;
     referenceCanvasRef.current = referenceCanvas;
+    referenceSampleCanvasRef.current = referenceSampleCanvas;
     sampleCanvasRef.current = sampleCanvas;
+
+    const colorCtx = colorCanvas.getContext('2d', { willReadFrequently: true })!;
+    const heightCtx = heightCanvas.getContext('2d', { willReadFrequently: true })!;
+    const completedHeightCtx = completedHeightCanvas.getContext('2d', { willReadFrequently: true })!;
+    const strokeHeightCtx = strokeHeightCanvas.getContext('2d', { willReadFrequently: true })!;
+    const fluidBaseCtx = fluidBaseCanvas.getContext('2d', { willReadFrequently: true })!;
+    const fluidMaskCtx = fluidMaskCanvas.getContext('2d', { willReadFrequently: true })!;
+    const referenceSampleCtx = referenceSampleCanvas.getContext('2d', { willReadFrequently: true })!;
+    const paintSampleCtx = paintSampleCanvas.getContext('2d', { willReadFrequently: true })!;
 
     for (const canvas of [heightCanvas, completedHeightCanvas]) {
       const ctx = canvas.getContext('2d')!;
@@ -223,16 +394,36 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
     scene.add(referenceMesh);
     referenceMeshRef.current = referenceMesh;
 
-    const colorTexture = new THREE.CanvasTexture(colorCanvas);
+    // Interactive textures are half resolution; the full-resolution canvases
+    // remain untouched and are bound only for the final PNG export.
+    const displayColorCanvas = document.createElement('canvas');
+    const displayHeightCanvas = document.createElement('canvas');
+    displayColorCanvas.width = DISPLAY_W;
+    displayColorCanvas.height = DISPLAY_H;
+    displayHeightCanvas.width = DISPLAY_W;
+    displayHeightCanvas.height = DISPLAY_H;
+    const displayColorCtx = displayColorCanvas.getContext('2d', { willReadFrequently: true })!;
+    const displayHeightCtx = displayHeightCanvas.getContext('2d', { willReadFrequently: true })!;
+    const colorTexture = new THREE.CanvasTexture(displayColorCanvas);
     colorTexture.colorSpace = THREE.SRGBColorSpace;
     colorTexture.minFilter = THREE.LinearFilter;
     colorTexture.magFilter = THREE.LinearFilter;
     colorTexture.generateMipmaps = false;
-    const heightTexture = new THREE.CanvasTexture(heightCanvas);
+    const heightTexture = new THREE.CanvasTexture(displayHeightCanvas);
     heightTexture.colorSpace = THREE.NoColorSpace;
     heightTexture.minFilter = THREE.LinearFilter;
     heightTexture.magFilter = THREE.LinearFilter;
     heightTexture.generateMipmaps = false;
+    const exportColorTexture = new THREE.CanvasTexture(colorCanvas);
+    exportColorTexture.colorSpace = THREE.SRGBColorSpace;
+    exportColorTexture.minFilter = THREE.LinearFilter;
+    exportColorTexture.magFilter = THREE.LinearFilter;
+    exportColorTexture.generateMipmaps = false;
+    const exportHeightTexture = new THREE.CanvasTexture(heightCanvas);
+    exportHeightTexture.colorSpace = THREE.NoColorSpace;
+    exportHeightTexture.minFilter = THREE.LinearFilter;
+    exportHeightTexture.magFilter = THREE.LinearFilter;
+    exportHeightTexture.generateMipmaps = false;
 
     const paintMaterial = new THREE.ShaderMaterial({
       vertexShader: impastoVertexShader,
@@ -243,11 +434,16 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       uniforms: {
         uColorTex: { value: colorTexture },
         uHeightTex: { value: heightTexture },
-        uTexelSize: { value: new THREE.Vector2(1 / PAINT_W, 1 / PAINT_H) },
-        uHeightStrength: { value: 9 },
-        uShininess: { value: 24 },
-        uSpecStrength: { value: propsRef.current.wetSheen ? 0.42 : 0 },
+        uTexelSize: { value: new THREE.Vector2(1 / DISPLAY_W, 1 / DISPLAY_H) },
+        uHeightStrength: { value: 16 },
+        uShininess: { value: 32 },
+        uSpecStrength: { value: 0.32 },
         uLayerOpacity: { value: propsRef.current.paintOpacity / 100 },
+        uRoughness: { value: 0.32 },
+        uCavity: { value: 0.35 },
+        uCanvasTooth: { value: 0.22 },
+        uSmoothNormals: { value: 1 },
+        uSpecularModel: { value: 0 },
         uLightDir: { value: new THREE.Vector3(-0.55, 0.75, 1) },
         uLightColor: { value: new THREE.Color('#fff4df') },
       },
@@ -258,6 +454,29 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
     scene.add(paintMesh);
     paintMeshRef.current = paintMesh;
     paintMaterialRef.current = paintMaterial;
+
+    const updateSurface = () => {
+      const settings = propsRef.current.advanced;
+      const angle = THREE.MathUtils.degToRad(settings.lightAngle);
+      const elevation = THREE.MathUtils.degToRad(settings.lightElevation);
+      const light = paintMaterial.uniforms.uLightDir.value as THREE.Vector3;
+      light.set(
+        Math.cos(angle) * Math.cos(elevation),
+        Math.sin(angle) * Math.cos(elevation),
+        Math.max(0.08, Math.sin(elevation)),
+      ).normalize();
+      paintMaterial.uniforms.uHeightStrength.value = settings.relief / 100 * 22;
+      paintMaterial.uniforms.uShininess.value = 4 + (1 - settings.roughness / 100) * 110;
+      paintMaterial.uniforms.uSpecStrength.value = settings.gloss / 100 * 0.72;
+      paintMaterial.uniforms.uRoughness.value = Math.max(0.025, settings.roughness / 100);
+      paintMaterial.uniforms.uCavity.value = settings.cavity / 100;
+      paintMaterial.uniforms.uCanvasTooth.value = settings.canvasTooth / 100;
+      paintMaterial.uniforms.uSmoothNormals.value = settings.smoothNormals ? 1 : 0;
+      paintMaterial.uniforms.uSpecularModel.value = settings.specularModel === 'ggx' ? 1 : 0;
+      needsRenderRef.current = true;
+    };
+    surfaceUpdateRef.current = updateSurface;
+    updateSurface();
 
     const cursor = document.createElement('div');
     cursor.className = 'brush-cursor';
@@ -285,13 +504,42 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       };
     };
 
-    const sampleReference = (point: Point) => {
-      const canvas = referenceCanvasRef.current!;
-      const x = Math.max(0, Math.min(PAINT_W - 1, Math.round(point.x)));
-      const y = Math.max(0, Math.min(PAINT_H - 1, Math.round(point.y)));
-      const data = canvas.getContext('2d', { willReadFrequently: true })!.getImageData(x, y, 1, 1).data;
+    const readPixel = (canvas: HTMLCanvasElement, x: number, y: number) => {
+      const ctx = sampleCanvas.getContext('2d', { willReadFrequently: true })!;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.drawImage(canvas, x, y, 1, 1, 0, 0, 1, 1);
+      const data = ctx.getImageData(0, 0, 1, 1).data;
+      ctx.restore();
+      return data;
+    };
+
+    const sampleReference = (point: Point, fast = false) => {
+      const canvas = fast ? referenceSampleCanvasRef.current! : referenceCanvasRef.current!;
+      const x = Math.max(0, Math.min(canvas.width - 1, Math.round(point.x / PAINT_W * canvas.width)));
+      const y = Math.max(0, Math.min(canvas.height - 1, Math.round(point.y / PAINT_H * canvas.height)));
+      const data = fast ? referenceSampleCtx.getImageData(x, y, 1, 1).data : readPixel(canvas, x, y);
       if (!propsRef.current.reference || data[3] === 0) return PAPER;
       return rgbToHex(data[0], data[1], data[2]);
+    };
+
+    const samplePaint = (point: Point): string | null => {
+      // Refresh a small CPU-backed copy instead of reading back the 2048px
+      // painting for every bristle. The copy is only refreshed at pickup cadence.
+      paintSampleCtx.save();
+      paintSampleCtx.setTransform(1, 0, 0, 1, 0, 0);
+      paintSampleCtx.globalCompositeOperation = 'source-over';
+      paintSampleCtx.globalAlpha = 1;
+      paintSampleCtx.clearRect(0, 0, 256, 144);
+      paintSampleCtx.drawImage(colorCanvas, 0, 0, 256, 144);
+      paintSampleCtx.restore();
+      const x = Math.max(0, Math.min(255, Math.round(point.x / PAINT_W * 256)));
+      const y = Math.max(0, Math.min(143, Math.round(point.y / PAINT_H * 144)));
+      const data = paintSampleCtx.getImageData(x, y, 1, 1).data;
+      return data[3] < 8 ? null : rgbToHex(data[0], data[1], data[2]);
     };
 
     const sampleComposite = (point: Point) => {
@@ -329,11 +577,12 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
     const getTintedStamp = (stroke: Stroke, color: string) => {
       const stamp = getStamp(stroke);
       if (stroke.tool === 'eraser') return stamp.color;
-      const key = `${stroke.brushType}:${stroke.seed}:${color}`;
+      const tintColor = quantizeColor(color);
+      const key = `${stroke.brushType}:${stroke.seed}:${tintColor}`;
       const cached = tintCacheRef.current.get(key);
       if (cached) return cached;
-      if (tintCacheRef.current.size >= 72) tintCacheRef.current.clear();
-      const tinted = tintBrush(stamp.color, color);
+      if (tintCacheRef.current.size >= 128) tintCacheRef.current.clear();
+      const tinted = tintBrush(stamp.color, tintColor);
       tintCacheRef.current.set(key, tinted);
       return tinted;
     };
@@ -343,7 +592,7 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       if (cached) return cached;
       const scaled = document.createElement('canvas');
       scaled.width = scaled.height = 256;
-      const ctx = scaled.getContext('2d')!;
+      const ctx = scaled.getContext('2d', { willReadFrequently: true })!;
       ctx.drawImage(getStamp(stroke).height, 0, 0);
       const amount = Math.round(stroke.thickness * (0.35 + stroke.opacity * 0.65) * 255);
       const image = ctx.getImageData(0, 0, scaled.width, scaled.height);
@@ -357,36 +606,261 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       return scaled;
     };
 
-    const paintAt = (stroke: Stroke, point: StampPoint) => {
+    const getBristles = (stroke: Stroke) => {
+      const cached = bristleSpecsRef.current.get(stroke);
+      if (cached) return cached;
+      const settings = stroke.advanced;
+      const specs = getBristleSpecs(
+        stroke.brushType,
+        settings.bristleCount,
+        settings.spread,
+        settings.stiffness,
+        settings.jitter,
+        stroke.seed + 1,
+      );
+      bristleSpecsRef.current.set(stroke, specs);
+      return specs;
+    };
+
+    const resolveStrokeColor = (stroke: Stroke, point: Point) => {
+      if (stroke.tool === 'eraser') return stroke.color;
+      if (propsRef.current.autoSample && propsRef.current.reference && propsRef.current.referenceVisible) {
+        const sampled = sampleReference(point, true);
+        notifySampled(sampled);
+        return sampled;
+      }
+      return stroke.color;
+    };
+
+    /** Capture all mutable brush state in the point so replay needs no RNG. */
+    const prepareStampPoint = (
+      stroke: Stroke,
+      point: InputPoint,
+      angle: number,
+      previous: StampPoint | null,
+      distance: number,
+    ): StampPoint => {
+      const settings = stroke.advanced;
+      const order = stroke.points.length;
+      const pressure = clamp(point.pressure, 0.05, 1);
+      const scale = clamp(1 + (pressure - 0.5) * settings.pressureSensitivity / 100 * 0.9, 0.55, 1.35);
+      const initialLoad = 0.25 + settings.paintLoad / 100 * 0.75;
+      const load = previous
+        ? clamp(previous.load - distance / 260 * settings.dryOut / 100, 0.015, 1)
+        : initialLoad;
+      const sampled = resolveStrokeColor(stroke, point);
+      const pickup = settings.pickup / 100;
+      // Read the large paint surface at a restrained cadence. Bristle color
+      // state still carries the pickup between those samples.
+      const pickupCadence = settings.model === 'bristle' ? 8 : 12;
+      const sharedPickup = previous && pickup > 0 && (order === 1 || order % pickupCadence === 0)
+        ? samplePaint(point)
+        : null;
+      let color = varyColor(sampled, settings.colorVariation / 100, stroke.seed + order * 13);
+      if (stroke.tool !== 'eraser' && settings.model === 'stamp' && sharedPickup) {
+        color = mixPigment(color, sharedPickup, pickup * 0.35);
+      }
+      const stamped: StampPoint = {
+        x: point.x,
+        y: point.y,
+        pressure,
+        color,
+        angle,
+        order,
+        scale,
+        load,
+      };
+      if (stroke.tool === 'eraser' || settings.model !== 'bristle') return stamped;
+
+      const specs = getBristles(stroke);
+      const previousLoads = previous?.bristleLoads ?? specs.map(() => initialLoad);
+      const previousColors = previous?.bristleColors ?? specs.map(() => sampled);
+      stamped.bristleLoads = specs.map((spec, index) => {
+        const geometry = bristleGeometry(stroke, spec, stamped, index);
+        const world = localToWorld(point, angle, geometry.along, geometry.offset);
+        const depletion = distance / 260 * settings.dryOut / 100 * (0.55 + spec.tone * 0.9);
+        return clamp((previousLoads[index] ?? initialLoad) - depletion, 0.015, 1);
+      });
+      stamped.bristleColors = specs.map((spec, index) => {
+        const geometry = bristleGeometry(stroke, spec, stamped, index);
+        const world = localToWorld(point, angle, geometry.along, geometry.offset);
+        const referenceColor = propsRef.current.autoSample && propsRef.current.reference && propsRef.current.referenceVisible
+          ? sampleReference(world, true)
+          : sampled;
+        const carried = previousColors[index] ?? sampled;
+        const base = mixPigment(carried, referenceColor, propsRef.current.autoSample ? 0.42 : 0.16);
+        const varied = varyColor(base, settings.colorVariation / 100, stroke.seed + order * 31 + index * 17);
+        const pickedUp = sharedPickup;
+        const bristleLoad = stamped.bristleLoads?.[index] ?? load;
+        return pickedUp
+          ? mixPigment(varied, pickedUp, pickup * (0.28 + bristleLoad * 0.32))
+          : varied;
+      });
+      return stamped;
+    };
+
+    const traceBristle = (ctx: CanvasRenderingContext2D, geometry: BristleGeometry) => {
+      const startX = geometry.along - geometry.length * 0.5;
+      const endX = geometry.along + geometry.length * 0.5;
+      ctx.beginPath();
+      ctx.moveTo(startX, geometry.offset - geometry.bend * 0.5);
+      ctx.quadraticCurveTo(
+        geometry.along,
+        geometry.offset + geometry.bend * 0.18,
+        endX,
+        geometry.offset + geometry.bend,
+      );
+      ctx.stroke();
+    };
+
+    const paintBristle = (stroke: Stroke, point: StampPoint) => {
+      const specs = getBristles(stroke);
+      colorCtx.save();
+      strokeHeightCtx.save();
+      colorCtx.translate(point.x, point.y);
+      colorCtx.rotate(point.angle);
+      strokeHeightCtx.translate(point.x, point.y);
+      strokeHeightCtx.rotate(point.angle);
+      colorCtx.globalCompositeOperation = 'source-over';
+      colorCtx.lineCap = 'round';
+      colorCtx.lineJoin = 'round';
+      strokeHeightCtx.globalCompositeOperation = 'lighten';
+      strokeHeightCtx.lineCap = 'round';
+      strokeHeightCtx.lineJoin = 'round';
+      specs.forEach((spec, index) => {
+        const geometry = bristleGeometry(stroke, spec, point, index);
+        const bristleLoad = point.bristleLoads?.[index] ?? point.load;
+        // Sparse skips at low load create dry-brush breakup rather than merely
+        // lowering the opacity of an otherwise perfect solid mark.
+        if (bristleLoad < 0.42 && hash01(index + 1, point.order + 1, stroke.seed + 91) > 0.28 + bristleLoad * 1.25) return;
+        const color = point.bristleColors?.[index] ?? point.color;
+        const alpha = stroke.opacity * clamp(0.18 + bristleLoad * 0.92, 0.04, 1) * (0.76 + point.pressure * 0.24);
+        colorCtx.globalAlpha = alpha;
+        colorCtx.strokeStyle = color;
+        colorCtx.lineWidth = geometry.width;
+        traceBristle(colorCtx, geometry);
+
+        const height = Math.round(255 * stroke.thickness * (0.35 + stroke.opacity * 0.65) * (0.25 + bristleLoad * 0.75));
+        if (height > 0) {
+          strokeHeightCtx.globalAlpha = 1;
+          strokeHeightCtx.strokeStyle = `rgb(${height},${height},${height})`;
+          strokeHeightCtx.lineWidth = geometry.width * 1.08;
+          traceBristle(strokeHeightCtx, geometry);
+        }
+      });
+      colorCtx.restore();
+      strokeHeightCtx.restore();
+      heightComposeDirtyRef.current = true;
+      needsRenderRef.current = true;
+    };
+
+    const paintStamp = (stroke: Stroke, point: StampPoint) => {
       const stamp = getStamp(stroke);
-      const half = stroke.size / 2;
-      const colorCtx = colorCanvas.getContext('2d')!;
+      const half = stroke.size * point.scale / 2;
       colorCtx.save();
       colorCtx.translate(point.x, point.y);
       colorCtx.rotate(point.angle);
-      colorCtx.globalAlpha = stroke.opacity;
+      const loadFlow = stroke.advanced.model === 'stamp' ? 0.35 + point.load * 0.65 : 1;
+      colorCtx.globalAlpha = stroke.opacity * (0.76 + point.pressure * 0.24) * loadFlow;
       colorCtx.globalCompositeOperation = stroke.tool === 'eraser' ? 'destination-out' : 'source-over';
-      colorCtx.drawImage(getTintedStamp(stroke, point.color), -half, -half, stroke.size, stroke.size);
+      colorCtx.drawImage(getTintedStamp(stroke, point.color), -half, -half, half * 2, half * 2);
       colorCtx.restore();
 
-      const heightCtx = strokeHeightCanvas.getContext('2d')!;
-      heightCtx.save();
-      heightCtx.translate(point.x, point.y);
-      heightCtx.rotate(point.angle);
+      strokeHeightCtx.save();
+      strokeHeightCtx.translate(point.x, point.y);
+      strokeHeightCtx.rotate(point.angle);
       if (stroke.tool === 'eraser') {
-        heightCtx.globalCompositeOperation = 'source-over';
-        heightCtx.globalAlpha = stroke.opacity * 0.92;
-        heightCtx.drawImage(stamp.eraseHeight, -half, -half, stroke.size, stroke.size);
+        strokeHeightCtx.globalCompositeOperation = 'source-over';
+        strokeHeightCtx.globalAlpha = stroke.opacity * 0.92;
+        strokeHeightCtx.drawImage(stamp.eraseHeight, -half, -half, half * 2, half * 2);
       } else {
         // Max blending keeps overlapping stamps inside one stroke smooth.
-        // The completed stroke is added to earlier strokes only once.
-        heightCtx.globalCompositeOperation = 'lighten';
-        heightCtx.globalAlpha = 1;
-        heightCtx.drawImage(getStrokeHeightStamp(stroke), -half, -half, stroke.size, stroke.size);
+        strokeHeightCtx.globalCompositeOperation = 'lighter';
+        strokeHeightCtx.globalAlpha = stroke.advanced.model === 'stamp' ? 0.12 + point.load * 0.12 : 0.18;
+        strokeHeightCtx.drawImage(getStrokeHeightStamp(stroke), -half, -half, half * 2, half * 2);
       }
-      heightCtx.restore();
+      strokeHeightCtx.restore();
       heightComposeDirtyRef.current = true;
       needsRenderRef.current = true;
+    };
+
+    /** Bounded wet compositing keeps Fluid interactive even at 2048 × 1152. */
+    const paintFluid = (stroke: Stroke, point: StampPoint) => {
+      const size = stroke.size * point.scale;
+      const half = size / 2;
+      const extent = Math.ceil(size * 0.74 + 8);
+      const x0 = Math.max(0, Math.floor(point.x - extent));
+      const y0 = Math.max(0, Math.floor(point.y - extent));
+      const x1 = Math.min(PAINT_W, Math.ceil(point.x + extent));
+      const y1 = Math.min(PAINT_H, Math.ceil(point.y + extent));
+      const width = x1 - x0;
+      const height = y1 - y0;
+      if (width <= 0 || height <= 0) return;
+
+      fluidBaseCtx.save();
+      fluidBaseCtx.setTransform(1, 0, 0, 1, 0, 0);
+      fluidBaseCtx.globalCompositeOperation = 'source-over';
+      fluidBaseCtx.globalAlpha = 1;
+      fluidBaseCtx.clearRect(0, 0, FLUID_TILE, FLUID_TILE);
+      fluidBaseCtx.drawImage(colorCanvas, x0, y0, width, height, 0, 0, width, height);
+      fluidBaseCtx.restore();
+
+      fluidMaskCtx.save();
+      fluidMaskCtx.setTransform(1, 0, 0, 1, 0, 0);
+      fluidMaskCtx.globalCompositeOperation = 'source-over';
+      fluidMaskCtx.globalAlpha = 1;
+      fluidMaskCtx.clearRect(0, 0, FLUID_TILE, FLUID_TILE);
+      fluidMaskCtx.translate(point.x - x0, point.y - y0);
+      fluidMaskCtx.rotate(point.angle);
+      fluidMaskCtx.drawImage(getStamp(stroke).color, -half, -half, size, size);
+      fluidMaskCtx.restore();
+
+      const baseImage = fluidBaseCtx.getImageData(0, 0, width, height);
+      const maskImage = fluidMaskCtx.getImageData(0, 0, width, height);
+      const source = hexToRgb(point.color);
+      const flow = stroke.opacity * (0.76 + point.pressure * 0.24) * (0.38 + point.load * 0.62);
+      const pickup = stroke.advanced.pickup / 100 * (0.35 + point.load * 0.65);
+      for (let index = 0; index < baseImage.data.length; index += 4) {
+        const sourceAlpha = maskImage.data[index + 3] / 255 * flow;
+        if (sourceAlpha <= 0.001) continue;
+        const destinationAlpha = baseImage.data[index + 3] / 255;
+        const destinationR = baseImage.data[index];
+        const destinationG = baseImage.data[index + 1];
+        const destinationB = baseImage.data[index + 2];
+        const mixAmount = pickup * destinationAlpha;
+        const mixedR = mixChannel(source[0], destinationR, mixAmount);
+        const mixedG = mixChannel(source[1], destinationG, mixAmount);
+        const mixedB = mixChannel(source[2], destinationB, mixAmount);
+        const outputAlpha = sourceAlpha + destinationAlpha * (1 - sourceAlpha);
+        if (outputAlpha <= 0) continue;
+        const destinationWeight = destinationAlpha * (1 - sourceAlpha);
+        baseImage.data[index] = Math.round((mixedR * sourceAlpha + destinationR * destinationWeight) / outputAlpha);
+        baseImage.data[index + 1] = Math.round((mixedG * sourceAlpha + destinationG * destinationWeight) / outputAlpha);
+        baseImage.data[index + 2] = Math.round((mixedB * sourceAlpha + destinationB * destinationWeight) / outputAlpha);
+        baseImage.data[index + 3] = Math.round(outputAlpha * 255);
+      }
+      colorCtx.save();
+      colorCtx.setTransform(1, 0, 0, 1, 0, 0);
+      colorCtx.globalAlpha = 1;
+      colorCtx.globalCompositeOperation = 'source-over';
+      colorCtx.putImageData(baseImage, x0, y0);
+      colorCtx.restore();
+
+      strokeHeightCtx.save();
+      strokeHeightCtx.translate(point.x, point.y);
+      strokeHeightCtx.rotate(point.angle);
+      strokeHeightCtx.globalCompositeOperation = 'lighter';
+      strokeHeightCtx.globalAlpha = 0.12 + point.load * 0.12;
+      strokeHeightCtx.drawImage(getStrokeHeightStamp(stroke), -half, -half, size, size);
+      strokeHeightCtx.restore();
+      heightComposeDirtyRef.current = true;
+      needsRenderRef.current = true;
+    };
+
+    const paintAt = (stroke: Stroke, point: StampPoint) => {
+      if (stroke.tool === 'eraser' || stroke.advanced.model === 'stamp') paintStamp(stroke, point);
+      else if (stroke.advanced.model === 'bristle') paintBristle(stroke, point);
+      else paintFluid(stroke, point);
     };
 
     const fillHeight = (canvas: HTMLCanvasElement) => {
@@ -401,42 +875,82 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
     };
 
     const prepareStrokeHeight = () => {
-      const ctx = strokeHeightCanvas.getContext('2d')!;
-      ctx.save();
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.globalAlpha = 1;
-      ctx.clearRect(0, 0, PAINT_W, PAINT_H);
-      ctx.restore();
+      strokeHeightCtx.save();
+      strokeHeightCtx.setTransform(1, 0, 0, 1, 0, 0);
+      strokeHeightCtx.globalCompositeOperation = 'source-over';
+      strokeHeightCtx.globalAlpha = 1;
+      strokeHeightCtx.clearRect(0, 0, PAINT_W, PAINT_H);
+      strokeHeightCtx.restore();
     };
 
     const composeHeight = () => {
-      const ctx = heightCanvas.getContext('2d')!;
-      ctx.save();
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = '#000000';
-      ctx.fillRect(0, 0, PAINT_W, PAINT_H);
-      ctx.drawImage(completedHeightCanvas, 0, 0);
+      heightCtx.save();
+      heightCtx.setTransform(1, 0, 0, 1, 0, 0);
+      heightCtx.globalCompositeOperation = 'source-over';
+      heightCtx.globalAlpha = 1;
+      heightCtx.fillStyle = '#000000';
+      heightCtx.fillRect(0, 0, PAINT_W, PAINT_H);
+      heightCtx.drawImage(completedHeightCanvas, 0, 0);
       const current = currentStrokeRef.current;
       if (current) {
-        ctx.globalCompositeOperation = current.tool === 'eraser' ? 'source-over' : 'lighter';
-        ctx.globalAlpha = current.tool === 'eraser' ? 1 : 0.65;
-        ctx.drawImage(strokeHeightCanvas, 0, 0);
+        heightCtx.globalCompositeOperation = current.tool === 'eraser' ? 'source-over' : 'lighter';
+        heightCtx.globalAlpha = current.tool === 'eraser' ? 1 : 0.65;
+        heightCtx.drawImage(strokeHeightCanvas, 0, 0);
       }
-      ctx.restore();
+      heightCtx.restore();
       needsRenderRef.current = true;
     };
 
+    /** Pairwise flux exchanges conserve height in the interior of the region. */
+    const levelHeightRegion = (bounds: Bounds, leveling: number) => {
+      if (bounds.width < 2 || bounds.height < 2 || leveling <= 0) return;
+      const image = completedHeightCtx.getImageData(bounds.x, bounds.y, bounds.width, bounds.height);
+      const source = new Float32Array(bounds.width * bounds.height);
+      const next = new Float32Array(source.length);
+      for (let index = 0; index < source.length; index++) {
+        source[index] = image.data[index * 4];
+        next[index] = source[index];
+      }
+      const amount = clamp(leveling / 100 * 0.22, 0, 0.22);
+      for (let y = 0; y < bounds.height; y++) {
+        for (let x = 0; x < bounds.width; x++) {
+          const index = y * bounds.width + x;
+          if (x + 1 < bounds.width) {
+            const right = index + 1;
+            const flux = (source[index] - source[right]) * amount * 0.25;
+            next[index] -= flux;
+            next[right] += flux;
+          }
+          if (y + 1 < bounds.height) {
+            const below = index + bounds.width;
+            const flux = (source[index] - source[below]) * amount * 0.25;
+            next[index] -= flux;
+            next[below] += flux;
+          }
+        }
+      }
+      for (let index = 0; index < next.length; index++) {
+        const value = Math.round(clamp(next[index], 0, 255));
+        image.data[index * 4] = value;
+        image.data[index * 4 + 1] = value;
+        image.data[index * 4 + 2] = value;
+        image.data[index * 4 + 3] = 255;
+      }
+      completedHeightCtx.putImageData(image, bounds.x, bounds.y);
+    };
+
     const commitStrokeHeight = (stroke: Stroke) => {
-      const ctx = completedHeightCanvas.getContext('2d')!;
-      ctx.save();
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalCompositeOperation = stroke.tool === 'eraser' ? 'source-over' : 'lighter';
-      ctx.globalAlpha = stroke.tool === 'eraser' ? 1 : 0.65;
-      ctx.drawImage(strokeHeightCanvas, 0, 0);
-      ctx.restore();
+      completedHeightCtx.save();
+      completedHeightCtx.setTransform(1, 0, 0, 1, 0, 0);
+      completedHeightCtx.globalCompositeOperation = stroke.tool === 'eraser' ? 'source-over' : 'lighter';
+      completedHeightCtx.globalAlpha = stroke.tool === 'eraser' ? 1 : 0.65;
+      completedHeightCtx.drawImage(strokeHeightCanvas, 0, 0);
+      completedHeightCtx.restore();
+      if (stroke.tool !== 'eraser') {
+        stroke.bounds = stroke.bounds ?? strokeBounds(stroke);
+        levelHeightRegion(stroke.bounds, stroke.advanced.leveling);
+      }
+      heightComposeDirtyRef.current = true;
     };
 
     const flushHeight = () => {
@@ -446,7 +960,12 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
     };
 
     const clearPaint = () => {
-      colorCanvas.getContext('2d')!.clearRect(0, 0, PAINT_W, PAINT_H);
+      colorCtx.save();
+      colorCtx.setTransform(1, 0, 0, 1, 0, 0);
+      colorCtx.globalAlpha = 1;
+      colorCtx.globalCompositeOperation = 'source-over';
+      colorCtx.clearRect(0, 0, PAINT_W, PAINT_H);
+      colorCtx.restore();
       fillHeight(heightCanvas);
       fillHeight(completedHeightCanvas);
       prepareStrokeHeight();
@@ -475,17 +994,7 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       needsRenderRef.current = true;
     };
 
-    const resolveStrokeColor = (stroke: Stroke, point: Point) => {
-      if (stroke.tool === 'eraser') return stroke.color;
-      if (propsRef.current.autoSample && propsRef.current.reference && propsRef.current.referenceVisible) {
-        const sampled = sampleReference(point);
-        notifySampled(sampled);
-        return sampled;
-      }
-      return stroke.color;
-    };
-
-    const beginStroke = (point: Point) => {
+    const beginStroke = (point: InputPoint) => {
       const current = propsRef.current;
       if (current.tool !== 'brush' && current.tool !== 'knife' && current.tool !== 'eraser') return;
       const stroke: Stroke = {
@@ -495,38 +1004,39 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
         size: current.size,
         opacity: current.opacity / 100,
         thickness: current.thickness / 100,
-        seed: Math.floor(Math.random() * SEEDS_PER_BRUSH),
+        advanced: { ...current.advanced },
+        seed: Math.floor(Math.random() * 997),
         points: [],
       };
       currentStrokeRef.current = stroke;
       prepareStrokeHeight();
       drawingRef.current = true;
       lastPositionRef.current = point;
-      const stampedPoint = { ...point, color: resolveStrokeColor(stroke, point), angle: 0 };
+      const stampedPoint = prepareStampPoint(stroke, point, 0, null, 0);
       stroke.points.push(stampedPoint);
       paintAt(stroke, stampedPoint);
       propsRef.current.onDrawingChange(true);
     };
 
-    const extendStroke = (point: Point) => {
+    const extendStroke = (point: InputPoint) => {
       const stroke = currentStrokeRef.current;
       const from = lastPositionRef.current;
       if (!stroke || !from) return;
       const distance = Math.hypot(point.x - from.x, point.y - from.y);
       if (distance < 0.65) return;
-      const spacing = Math.max(1, stroke.size * (stroke.brushType === 'knife' ? 0.09 : 0.055));
+      const model = stroke.advanced.model;
+      const spacing = Math.max(1, stroke.size * (stroke.brushType === 'knife' ? 0.09 : model === 'bristle' ? 0.045 : model === 'fluid' ? 0.07 : 0.055));
       const steps = Math.max(1, Math.ceil(distance / spacing));
       const angle = Math.atan2(point.y - from.y, point.x - from.x);
 
       for (let index = 1; index <= steps; index++) {
         const t = index / steps;
-        const stampedPoint: StampPoint = {
+        const previous = stroke.points[stroke.points.length - 1] ?? null;
+        const stampedPoint = prepareStampPoint(stroke, {
           x: from.x + (point.x - from.x) * t,
           y: from.y + (point.y - from.y) * t,
-          color: stroke.color,
-          angle,
-        };
-        stampedPoint.color = resolveStrokeColor(stroke, stampedPoint);
+          pressure: from.pressure + (point.pressure - from.pressure) * t,
+        }, angle, previous, distance / steps);
         stroke.points.push(stampedPoint);
         paintAt(stroke, stampedPoint);
       }
@@ -536,6 +1046,7 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
     const endStroke = () => {
       const stroke = currentStrokeRef.current;
       if (stroke && stroke.points.length) {
+        stroke.bounds = strokeBounds(stroke);
         strokesRef.current = strokesRef.current.slice(0, presentRef.current + 1);
         strokesRef.current.push(stroke);
         presentRef.current = strokesRef.current.length - 1;
@@ -614,7 +1125,7 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       }
       renderer.domElement.setPointerCapture(event.pointerId);
       activePointerRef.current = event.pointerId;
-      beginStroke(point);
+      beginStroke({ ...point, pressure: eventPressure(event) });
     };
 
     const handlePointerMove = (event: PointerEvent) => {
@@ -634,7 +1145,7 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
         const current = propsRef.current;
         if (current.autoSample && current.reference && current.referenceVisible && (current.tool === 'brush' || current.tool === 'knife')) {
           const hoverPoint = pointerToCanvas(event.clientX, event.clientY);
-          if (hoverPoint) notifySampled(sampleReference(hoverPoint));
+          if (hoverPoint) notifySampled(sampleReference(hoverPoint, true));
         }
       }
       if (!drawingRef.current || activePointerRef.current !== event.pointerId) return;
@@ -642,7 +1153,7 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       const events = coalesced.length ? coalesced : [event];
       events.forEach((item) => {
         const point = pointerToCanvas(item.clientX, item.clientY);
-        if (point) extendStroke(point);
+        if (point) extendStroke({ ...point, pressure: eventPressure(item) });
       });
     };
 
@@ -681,7 +1192,7 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       const width = container.clientWidth;
       const height = container.clientHeight;
       if (!width || !height) return;
-      const padding = width < 640 || height < 480 ? 24 : 52;
+      const padding = width < 640 || height < 480 ? 20 : 64;
       const availableWidth = Math.max(32, width - padding * 2);
       const availableHeight = Math.max(32, height - padding * 2);
       const displayWidth = Math.min(availableWidth, availableHeight * ASPECT);
@@ -694,13 +1205,21 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
     resizeObserver.observe(container);
 
     let animationFrame = 0;
-    const render = () => {
-      flushHeight();
-      if (needsRenderRef.current) {
+    let lastRenderAt = -Infinity;
+    const render = (time = 0) => {
+      // Coalesce bursts of pointer events into one texture upload/render. The
+      // painting itself remains full resolution; only presentation is capped.
+      if (needsRenderRef.current && time - lastRenderAt >= 32) {
+        flushHeight();
+        displayColorCtx.clearRect(0, 0, DISPLAY_W, DISPLAY_H);
+        displayColorCtx.drawImage(colorCanvas, 0, 0, DISPLAY_W, DISPLAY_H);
+        displayHeightCtx.clearRect(0, 0, DISPLAY_W, DISPLAY_H);
+        displayHeightCtx.drawImage(heightCanvas, 0, 0, DISPLAY_W, DISPLAY_H);
         colorTexture.needsUpdate = true;
         heightTexture.needsUpdate = true;
         renderer.render(scene, camera);
         needsRenderRef.current = false;
+        lastRenderAt = time;
       }
       animationFrame = requestAnimationFrame(render);
     };
@@ -717,6 +1236,14 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
 
     const exportPNG = async (): Promise<Blob> => {
       flushHeight();
+      const savedColorTexture = paintMaterial.uniforms.uColorTex.value;
+      const savedHeightTexture = paintMaterial.uniforms.uHeightTex.value;
+      const savedTexelSize = (paintMaterial.uniforms.uTexelSize.value as THREE.Vector2).clone();
+      paintMaterial.uniforms.uColorTex.value = exportColorTexture;
+      paintMaterial.uniforms.uHeightTex.value = exportHeightTexture;
+      paintMaterial.uniforms.uTexelSize.value.set(1 / PAINT_W, 1 / PAINT_H);
+      exportColorTexture.needsUpdate = true;
+      exportHeightTexture.needsUpdate = true;
       const savedZoom = camera.zoom;
       const savedPosition = camera.position.clone();
       const savedQuaternion = camera.quaternion.clone();
@@ -741,6 +1268,9 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       } finally {
         renderer.setRenderTarget(savedTarget);
         target.dispose();
+        paintMaterial.uniforms.uColorTex.value = savedColorTexture;
+        paintMaterial.uniforms.uHeightTex.value = savedHeightTexture;
+        paintMaterial.uniforms.uTexelSize.value.copy(savedTexelSize);
         camera.zoom = savedZoom;
         camera.position.copy(savedPosition);
         camera.quaternion.copy(savedQuaternion);
@@ -771,12 +1301,12 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
     apiRef.current = {
       setReference: (reference) => {
         drawImageContain(referenceCanvas, reference?.image ?? null);
+        drawImageContain(referenceSampleCanvas, reference?.image ?? null);
         referenceTexture.needsUpdate = true;
         referenceMesh.visible = Boolean(reference) && propsRef.current.referenceVisible;
         lastSampledColorRef.current = '';
         if (reference && propsRef.current.autoSample && propsRef.current.referenceVisible) {
-          // Give the brush a meaningful starting color before the first pointer move.
-          notifySampled(sampleReference({ x: PAINT_W / 2, y: PAINT_H / 2 }));
+          notifySampled(sampleReference({ x: PAINT_W / 2, y: PAINT_H / 2 }, true));
         }
         needsRenderRef.current = true;
       },
@@ -823,11 +1353,14 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
       referenceTexture.dispose();
       colorTexture.dispose();
       heightTexture.dispose();
+      exportColorTexture.dispose();
+      exportHeightTexture.dispose();
       planeGeometry.dispose();
       paperMaterial.dispose();
       referenceMaterial.dispose();
       paintMaterial.dispose();
       renderer.dispose();
+      surfaceUpdateRef.current = null;
       apiRef.current = null;
       rendererRef.current = null;
     };
@@ -865,11 +1398,8 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
   }, [props.paintOpacity]);
 
   useEffect(() => {
-    if (paintMaterialRef.current) {
-      paintMaterialRef.current.uniforms.uSpecStrength.value = props.wetSheen ? 0.42 : 0;
-    }
-    needsRenderRef.current = true;
-  }, [props.wetSheen]);
+    surfaceUpdateRef.current?.();
+  }, [props.advanced]);
 
   useEffect(() => {
     const camera = cameraRef.current;

@@ -19,10 +19,18 @@ import {
   Upload,
 } from 'lucide-react';
 import BrushPanel from './components/BrushPanel';
+import HelpContent from './components/HelpContent';
 import ImpastoCanvas, { type ImpastoHandle } from './components/ImpastoCanvas';
 import Modal from './components/Modal';
 import Toolbar from './components/Toolbar';
-import type { BrushType, ReferenceImage, Tool } from './types';
+import {
+  DEFAULT_ADVANCED_BRUSH,
+  type AdvancedBrushSettings,
+  type BrushPreset,
+  type BrushType,
+  type ReferenceImage,
+  type Tool,
+} from './types';
 import './App.css';
 
 const EXAMPLE_IMAGE = `${import.meta.env.BASE_URL}images/studio-still-life.jpg`;
@@ -56,7 +64,7 @@ export default function App() {
   const [paintOpacity, setPaintOpacity] = useState(100);
   const [paintVisible, setPaintVisible] = useState(true);
   const [thickness, setThickness] = useState(68);
-  const [wetSheen, setWetSheen] = useState(true);
+  const [advanced, setAdvanced] = useState<AdvancedBrushSettings>({ ...DEFAULT_ADVANCED_BRUSH });
   const [reference, setReference] = useState<ReferenceImage | null>(null);
   const [referenceOpacity, setReferenceOpacity] = useState(100);
   const [referenceVisible, setReferenceVisible] = useState(true);
@@ -230,8 +238,18 @@ export default function App() {
     setSize(54);
     setOpacity(82);
     setThickness(68);
-    setWetSheen(true);
-    showToast('Brush settings restored.');
+    setAdvanced({ ...DEFAULT_ADVANCED_BRUSH });
+    showToast('Brush and surface settings restored.');
+  };
+
+  const applyPreset = (preset: BrushPreset) => {
+    setTool(preset.brushType === 'knife' ? 'knife' : 'brush');
+    setBrushType(preset.brushType);
+    setSize(preset.size);
+    setOpacity(preset.opacity);
+    setThickness(preset.thickness);
+    setAdvanced((current) => ({ ...current, ...preset.settings }));
+    showToast(`${preset.name} preset loaded. Every control is still editable.`);
   };
 
   const confirmClear = () => {
@@ -286,7 +304,7 @@ export default function App() {
         </div>
 
         <div className="header-actions">
-          <button className="help-button" onClick={() => setHelpOpen(true)}><HelpCircle size={16} /><span>How it works</span></button>
+          <button className="help-button" onClick={() => setHelpOpen(true)} aria-label="How Impasto works" title="How Impasto works (?)"><HelpCircle size={16} /><span>How it works</span></button>
           <span className="header-divider" />
           <button className="export-button" onClick={() => void handleExport()} disabled={exportBusy || Boolean(canvasError)} title="Flatten visible layers and export a PNG">
             {exportBusy ? <LoaderCircle className="spin" size={16} /> : <Download size={16} />}
@@ -362,7 +380,7 @@ export default function App() {
               referenceOpacity={referenceOpacity}
               referenceVisible={referenceVisible}
               autoSample={autoSample}
-              wetSheen={wetSheen}
+              advanced={advanced}
               zoom={zoom}
               comparing={comparing}
               onColorSampled={setColor}
@@ -412,7 +430,7 @@ export default function App() {
           brushType={brushType}
           onBrushTypeChange={(type) => {
             setBrushType(type);
-            setTool('brush');
+            setTool(type === 'knife' ? 'knife' : 'brush');
           }}
           color={color}
           size={size}
@@ -421,10 +439,10 @@ export default function App() {
           onOpacityChange={setOpacity}
           thickness={thickness}
           onThicknessChange={setThickness}
-          wetSheen={wetSheen}
-          onWetSheenChange={setWetSheen}
+          advanced={advanced}
+          onAdvancedChange={setAdvanced}
+          onApplyPreset={applyPreset}
           onReset={resetBrush}
-          onKnife={() => setTool('knife')}
           paintOpacity={paintOpacity}
           onPaintOpacityChange={setPaintOpacity}
           paintVisible={paintVisible}
@@ -471,15 +489,7 @@ export default function App() {
           className="help-modal"
           footer={<button className="primary-button" onClick={() => setHelpOpen(false)}>Let’s make something <ArrowRight size={16} /></button>}
         >
-          <p className="modal-intro">Impasto is a tactile oil-painting studio that runs entirely in your browser. No account, no uploads—just you and the canvas.</p>
-          <div className="help-steps">
-            <div><span>01</span><section><strong>Two layers, clearly separate</strong><p>Your reference stays locked on the lower layer. The transparent Paint layer above it holds every impasto stroke. Add or paste an image with Ctrl/⌘ V.</p></section></div>
-            <div><span>02</span><section><strong>Sample, then make it tactile</strong><p>With Sample reference layer on, the brush picks up colors beneath your cursor as you paint. Adjust flow and impasto; choosing a palette color switches to manual mixing.</p></section></div>
-            <div><span>03</span><section><strong>Keep layers independent</strong><p>Hide or fade either layer without changing the other. Hold Compare to reveal the reference, then export to flatten the visible layers into a full-resolution PNG.</p></section></div>
-          </div>
-          <div className="shortcut-grid">
-            <span><kbd>B</kbd> Brush</span><span><kbd>K</kbd> Palette knife</span><span><kbd>E</kbd> Eraser</span><span><kbd>I</kbd> Dropper</span><span><kbd>H</kbd> Pan</span><span><kbd>[ ]</kbd> Brush size</span><span><kbd>⌘ Z</kbd> Undo</span><span><kbd>⌘ S</kbd> Export</span>
-          </div>
+          <HelpContent />
         </Modal>
       )}
 
