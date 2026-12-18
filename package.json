@@ -1,16 +1,20 @@
 {
   "name": "impasto",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "vite --host 0.0.0.0",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview --host",
+    "preview": "vite preview --host 0.0.0.0",
     "typecheck": "tsc --noEmit",
-    "check:shaders": "node test/shader-check.mjs"
+    "check:shaders": "node test/shader-check.mjs",
+    "test": "npm run typecheck && npm run check:shaders"
   },
   "dependencies": {
+    "@fontsource/dm-sans": "^5.3.1",
+    "@fontsource/instrument-serif": "^5.3.1",
+    "lucide-react": "^1.94.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "three": "^0.169.0"
@@ -19,9 +23,9 @@
     "@types/react": "^18.3.11",
     "@types/react-dom": "^18.3.1",
     "@types/three": "^0.169.0",
-    "@vitejs/plugin-react": "^4.3.3",
+    "@vitejs/plugin-react": "^4.7.0",
     "glslang-wasm": "^1.1.1",
     "typescript": "^5.6.3",
-    "vite": "^5.4.10"
+    "vite": "^6.4.6"
   }
 }
