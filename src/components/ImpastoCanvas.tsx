@@ -1,568 +1,769 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import * as THREE from 'three';
-import { impastoVertexShader, impastoFragmentShader } from '../lib/shaders';
-import { createBrushBase, createHeightBase, tintBrush } from '../lib/brushes';
+import { createBrushStamp, tintBrush, type BrushStamp } from '../lib/brushes';
+import { impastoFragmentShader, impastoVertexShader } from '../lib/shaders';
+import type { BrushType, ReferenceImage, Tool } from '../types';
 
 export interface ImpastoHandle {
-  setImage: (img: HTMLImageElement) => void;
   exportPNG: () => Promise<Blob>;
   undo: () => void;
   redo: () => void;
   clear: () => void;
+  resetView: () => void;
 }
 
-export interface ImpastoProps {
-  brushColor: string;
-  brushSize: number;
-  brushOpacity: number;
-  bgOpacity: number;
-  mode: 'reference' | 'casual';
-  sampleMode: 'instant' | 'timer';
-  timerDuration: number;
+interface ImpastoProps {
+  color: string;
+  size: number;
+  opacity: number;
+  thickness: number;
+  brushType: BrushType;
+  tool: Tool;
+  reference: ReferenceImage | null;
+  referenceOpacity: number;
+  referenceVisible: boolean;
+  autoSample: boolean;
+  wetSheen: boolean;
+  zoom: number;
+  comparing: boolean;
   onColorSampled: (color: string) => void;
-  onHistoryChange?: (undo: boolean, redo: boolean) => void;
+  onHistoryChange: (canUndo: boolean, canRedo: boolean) => void;
+  onDrawingChange: (drawing: boolean) => void;
+  onZoomChange: (zoom: number) => void;
+  onNotice: (message: string) => void;
+  onError: (message: string) => void;
+}
+
+interface InternalHandle extends ImpastoHandle {
+  setReference: (reference: ReferenceImage | null) => void;
+}
+
+interface StampPoint {
+  x: number;
+  y: number;
+  color: string;
+  angle: number;
+}
+
+interface Stroke {
+  tool: 'brush' | 'knife' | 'eraser';
+  brushType: BrushType;
+  color: string;
+  size: number;
+  opacity: number;
+  thickness: number;
+  seed: number;
+  points: StampPoint[];
+}
+
+interface Point {
+  x: number;
+  y: number;
 }
 
 const PAINT_W = 2048;
-const ASPECT = 16 / 9;
-const PAINT_H = Math.round(PAINT_W / ASPECT);
+const PAINT_H = 1152;
+const ASPECT = PAINT_W / PAINT_H;
+const PAPER = '#f8f3e9';
+const SEEDS_PER_BRUSH = 4;
 
-interface Stroke {
-  opacity: number;
-  angle: number; // stroke direction (radians), updates as the stroke moves
-  heightStamp: number; // index into the precomputed height stamps
-  points: { x: number; y: number; color: string }[];
+function rgbToHex(r: number, g: number, b: number) {
+  return `#${[r, g, b].map((value) => value.toString(16).padStart(2, '0')).join('')}`;
 }
 
-interface SampledColor {
-  color: string;
-  alpha: number;
-}
+function drawImageContain(canvas: HTMLCanvasElement, image: HTMLImageElement | null) {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!image) return;
 
-/** Letterbox an image into a PAINT_W x PAINT_H canvas on a white background. */
-function drawImageLetterbox(ctx: CanvasRenderingContext2D, img: HTMLImageElement) {
-  const ir = img.width / img.height;
-  let dw = PAINT_W;
-  let dh = PAINT_H;
-  let dx = 0;
-  let dy = 0;
-  if (ir > ASPECT) {
-    dh = PAINT_W / ir;
-    dy = (PAINT_H - dh) / 2;
+  const imageWidth = image.naturalWidth || image.width;
+  const imageHeight = image.naturalHeight || image.height;
+  if (!imageWidth || !imageHeight) return;
+  const imageAspect = imageWidth / imageHeight;
+  let width = canvas.width;
+  let height = canvas.height;
+  let x = 0;
+  let y = 0;
+
+  if (imageAspect > ASPECT) {
+    height = canvas.width / imageAspect;
+    y = (canvas.height - height) / 2;
   } else {
-    dw = PAINT_H * ir;
-    dx = (PAINT_W - dw) / 2;
+    width = canvas.height * imageAspect;
+    x = (canvas.width - width) / 2;
   }
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, PAINT_W, PAINT_H);
-  ctx.drawImage(img, dx, dy, dw, dh);
+  ctx.drawImage(image, x, y, width, height);
 }
 
-/**
- * ImpastoCanvas owns the Three.js scene and the offscreen painting canvases.
- *
- * Layers:
- *  - background: MeshBasicMaterial with the reference image (or white in casual).
- *  - painting:   ShaderMaterial that fakes 3D impasto relief from a height field.
- *
- * Paint is deposited as textured bristle stamps onto a colour canvas and an
- * additive height canvas, both wrapped in CanvasTextures consumed by the shader.
- * Each stroke gets its own height-stamp pattern and its bristle grooves are
- * rotated to align with the stroke direction, so strokes look distinct and
- * textured instead of uniform.
- *
- * Pointer -> canvas coordinates use raycasting against the paint plane, so they
- * are correct even when the camera letterboxes the plane into the viewport.
- */
 const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const propsRef = useRef(props);
-  useEffect(() => {
-    propsRef.current = props;
-  }, [props]);
+  propsRef.current = props;
 
-  // Three.js refs
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
-  const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.OrthographicCamera | null>(null);
-  const bgMeshRef = useRef<THREE.Mesh | null>(null);
+  const referenceMeshRef = useRef<THREE.Mesh | null>(null);
   const paintMeshRef = useRef<THREE.Mesh | null>(null);
-  const colorTexRef = useRef<THREE.CanvasTexture | null>(null);
-  const heightTexRef = useRef<THREE.CanvasTexture | null>(null);
-  const bgTexRef = useRef<THREE.CanvasTexture | null>(null);
+  const paintMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
+  const referenceCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const colorCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const heightCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const imageRef = useRef<HTMLImageElement | null>(null);
-  const apiRef = useRef<ImpastoHandle | null>(null);
+  const needsRenderRef = useRef(true);
+  const apiRef = useRef<InternalHandle | null>(null);
+  const cursorRef = useRef<HTMLDivElement | null>(null);
+  const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const heightComposeDirtyRef = useRef(false);
 
-  // Stroke state
+  const stampBookRef = useRef<Record<BrushType, BrushStamp[]>>({
+    flat: [],
+    round: [],
+    fan: [],
+    knife: [],
+  });
+  const tintCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const strokeHeightStampsRef = useRef<WeakMap<Stroke, HTMLCanvasElement>>(new WeakMap());
   const strokesRef = useRef<Stroke[]>([]);
   const presentRef = useRef(-1);
   const currentStrokeRef = useRef<Stroke | null>(null);
   const drawingRef = useRef(false);
-  const waitingRef = useRef(false);
-  const lastPosRef = useRef<{ x: number; y: number } | null>(null);
-  const timerPosRef = useRef<{ clientX: number; clientY: number } | null>(null);
-  const ringElRef = useRef<HTMLDivElement | null>(null);
-  const needsRenderRef = useRef(true);
-  const lastSampledColorRef = useRef<string>('');
+  const activePointerRef = useRef<number | null>(null);
+  const lastPositionRef = useRef<Point | null>(null);
+  const lastSampledColorRef = useRef('');
+  const panRef = useRef<{
+    pointerId: number;
+    x: number;
+    y: number;
+    cameraX: number;
+    cameraY: number;
+  } | null>(null);
 
-  // Brush assets
-  const brushBaseRef = useRef<HTMLCanvasElement | null>(null);
-  const heightStampsRef = useRef<HTMLCanvasElement[]>([]);
-  const tintCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
-
-  // ---------- init ----------
   useEffect(() => {
     const container = containerRef.current!;
-    brushBaseRef.current = createBrushBase();
-    // Precompute several height-stamp patterns so each stroke gets its own texture.
-    heightStampsRef.current = [0, 1, 2, 3, 4].map((s) => createHeightBase(256, s));
-
-    // Offscreen painting canvases.
     const colorCanvas = document.createElement('canvas');
-    colorCanvas.width = PAINT_W;
-    colorCanvas.height = PAINT_H;
-    colorCanvasRef.current = colorCanvas;
-
     const heightCanvas = document.createElement('canvas');
-    heightCanvas.width = PAINT_W;
-    heightCanvas.height = PAINT_H;
+    const completedHeightCanvas = document.createElement('canvas');
+    const strokeHeightCanvas = document.createElement('canvas');
+    const referenceCanvas = document.createElement('canvas');
+    const sampleCanvas = document.createElement('canvas');
+    for (const canvas of [colorCanvas, heightCanvas, completedHeightCanvas, strokeHeightCanvas, referenceCanvas]) {
+      canvas.width = PAINT_W;
+      canvas.height = PAINT_H;
+    }
+    sampleCanvas.width = sampleCanvas.height = 1;
+    colorCanvasRef.current = colorCanvas;
     heightCanvasRef.current = heightCanvas;
+    referenceCanvasRef.current = referenceCanvas;
+    sampleCanvasRef.current = sampleCanvas;
 
-    const bgCanvas = document.createElement('canvas');
-    bgCanvas.width = PAINT_W;
-    bgCanvas.height = PAINT_H;
-    bgCanvasRef.current = bgCanvas;
-    bgCanvas.getContext('2d', { willReadFrequently: true })!.fillStyle = '#ffffff';
-    bgCanvas.getContext('2d', { willReadFrequently: true })!.fillRect(0, 0, PAINT_W, PAINT_H);
+    for (const canvas of [heightCanvas, completedHeightCanvas]) {
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, PAINT_W, PAINT_H);
+    }
 
-    // Renderer
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-    renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
-    renderer.setSize(container.clientWidth, container.clientHeight);
+    (Object.keys(stampBookRef.current) as BrushType[]).forEach((type) => {
+      stampBookRef.current[type] = Array.from({ length: SEEDS_PER_BRUSH }, (_, seed) =>
+        createBrushStamp(type, seed + 1),
+      );
+    });
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: false,
+        powerPreference: 'high-performance',
+      });
+    } catch (error) {
+      console.error('WebGL initialization failed', error);
+      propsRef.current.onError('This studio needs WebGL 2. Enable hardware acceleration or try a current browser, then reload this page.');
+      return;
+    }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
-    container.appendChild(renderer.domElement);
+    renderer.setClearColor(PAPER, 1);
+    renderer.domElement.setAttribute('aria-label', 'Interactive oil painting canvas');
+    renderer.domElement.setAttribute('role', 'img');
     renderer.domElement.style.touchAction = 'none';
-    renderer.domElement.style.cursor = 'crosshair';
+    renderer.domElement.style.display = 'block';
+    renderer.domElement.style.flex = '0 0 auto';
+    container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
-    // Scene + orthographic camera (fitted to the plane, letterboxed to viewport).
     const scene = new THREE.Scene();
-    sceneRef.current = scene;
+    scene.background = new THREE.Color('#ded8cc');
     const camera = new THREE.OrthographicCamera(-ASPECT, ASPECT, 1, -1, 0.1, 10);
     camera.position.z = 2;
     cameraRef.current = camera;
 
-    // Background layer (reference image / white paper).
-    const bgTex = new THREE.CanvasTexture(bgCanvas);
-    bgTex.colorSpace = THREE.SRGBColorSpace;
-    const bgMat = new THREE.MeshBasicMaterial({ map: bgTex, transparent: true, opacity: 1 });
-    const bgMesh = new THREE.Mesh(new THREE.PlaneGeometry(ASPECT * 2, 2), bgMat);
-    bgMesh.position.z = -0.1;
-    scene.add(bgMesh);
-    bgMeshRef.current = bgMesh;
-    bgTexRef.current = bgTex;
+    const planeGeometry = new THREE.PlaneGeometry(ASPECT * 2, 2);
+    const paperMaterial = new THREE.MeshBasicMaterial({ color: PAPER, toneMapped: false });
+    const paperMesh = new THREE.Mesh(planeGeometry, paperMaterial);
+    paperMesh.position.z = -0.2;
+    paperMesh.renderOrder = 0;
+    scene.add(paperMesh);
 
-    // Painting layer (custom impasto shader).
-    const colorTex = new THREE.CanvasTexture(colorCanvas);
-    colorTex.colorSpace = THREE.SRGBColorSpace;
-    colorTex.minFilter = THREE.LinearFilter;
-    colorTex.magFilter = THREE.LinearFilter;
-    colorTexRef.current = colorTex;
+    const referenceTexture = new THREE.CanvasTexture(referenceCanvas);
+    referenceTexture.colorSpace = THREE.SRGBColorSpace;
+    referenceTexture.minFilter = THREE.LinearFilter;
+    referenceTexture.magFilter = THREE.LinearFilter;
+    const referenceMaterial = new THREE.MeshBasicMaterial({
+      map: referenceTexture,
+      transparent: true,
+      opacity: 1,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const referenceMesh = new THREE.Mesh(planeGeometry, referenceMaterial);
+    referenceMesh.position.z = -0.1;
+    referenceMesh.renderOrder = 1;
+    referenceMesh.visible = false;
+    scene.add(referenceMesh);
+    referenceMeshRef.current = referenceMesh;
 
-    const heightTex = new THREE.CanvasTexture(heightCanvas);
-    heightTex.colorSpace = THREE.NoColorSpace;
-    heightTex.minFilter = THREE.LinearFilter;
-    heightTex.magFilter = THREE.LinearFilter;
-    heightTexRef.current = heightTex;
+    const colorTexture = new THREE.CanvasTexture(colorCanvas);
+    colorTexture.colorSpace = THREE.SRGBColorSpace;
+    colorTexture.minFilter = THREE.LinearFilter;
+    colorTexture.magFilter = THREE.LinearFilter;
+    colorTexture.generateMipmaps = false;
+    const heightTexture = new THREE.CanvasTexture(heightCanvas);
+    heightTexture.colorSpace = THREE.NoColorSpace;
+    heightTexture.minFilter = THREE.LinearFilter;
+    heightTexture.magFilter = THREE.LinearFilter;
+    heightTexture.generateMipmaps = false;
 
-    const mat = new THREE.ShaderMaterial({
+    const paintMaterial = new THREE.ShaderMaterial({
       vertexShader: impastoVertexShader,
       fragmentShader: impastoFragmentShader,
       transparent: true,
+      depthWrite: false,
+      toneMapped: false,
       uniforms: {
-        uColorTex: { value: colorTex },
-        uHeightTex: { value: heightTex },
+        uColorTex: { value: colorTexture },
+        uHeightTex: { value: heightTexture },
         uTexelSize: { value: new THREE.Vector2(1 / PAINT_W, 1 / PAINT_H) },
-        uHeightStrength: { value: 8.0 },
-        uShininess: { value: 22.0 },
-        uAmbient: { value: 0.5 },
-        uLightDir: { value: new THREE.Vector3(-0.6, 0.7, 1.0) },
-        uLightColor: { value: new THREE.Color('#fff6e0') },
+        uHeightStrength: { value: 9 },
+        uShininess: { value: 24 },
+        uSpecStrength: { value: propsRef.current.wetSheen ? 0.42 : 0 },
+        uLightDir: { value: new THREE.Vector3(-0.55, 0.75, 1) },
+        uLightColor: { value: new THREE.Color('#fff4df') },
       },
     });
-    const paintMesh = new THREE.Mesh(new THREE.PlaneGeometry(ASPECT * 2, 2), mat);
+    const paintMesh = new THREE.Mesh(planeGeometry, paintMaterial);
+    paintMesh.renderOrder = 2;
     scene.add(paintMesh);
     paintMeshRef.current = paintMesh;
+    paintMaterialRef.current = paintMaterial;
 
-    // Timer/sampling ring overlay.
-    const ring = document.createElement('div');
-    ring.className = 'sample-ring';
-    ring.style.display = 'none';
-    container.appendChild(ring);
-    ringElRef.current = ring;
+    const cursor = document.createElement('div');
+    cursor.className = 'brush-cursor';
+    cursor.style.display = 'none';
+    container.appendChild(cursor);
+    cursorRef.current = cursor;
 
-    // ---------- helpers ----------
     const raycaster = new THREE.Raycaster();
     const ndc = new THREE.Vector2();
 
-    const pointerToCanvas = (clientX: number, clientY: number): { x: number; y: number } | null => {
+    const pointerToCanvas = (clientX: number, clientY: number): Point | null => {
       const rect = renderer.domElement.getBoundingClientRect();
+      if (!rect.width || !rect.height) return null;
       ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
       ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      camera.updateMatrixWorld();
       raycaster.setFromCamera(ndc, camera);
-      const hits = raycaster.intersectObject(paintMesh, false);
-      if (hits.length === 0) return null;
-      const p = hits[0].point;
+      const hit = raycaster.intersectObject(paintMesh, false)[0];
+      if (!hit) return null;
       return {
-        x: (p.x / ASPECT + 1) * 0.5 * PAINT_W,
-        y: (1 - p.y) * 0.5 * PAINT_H,
+        x: (hit.point.x / ASPECT + 1) * 0.5 * PAINT_W,
+        y: (1 - hit.point.y) * 0.5 * PAINT_H,
       };
     };
 
-    const sampleColor = (x: number, y: number): SampledColor => {
-      const ctx = bgCanvas.getContext('2d', { willReadFrequently: true })!;
-      const cx = Math.max(0, Math.min(PAINT_W - 1, Math.round(x)));
-      const cy = Math.max(0, Math.min(PAINT_H - 1, Math.round(y)));
-      const d = ctx.getImageData(cx, cy, 1, 1).data;
-      return { color: `rgb(${d[0]},${d[1]},${d[2]})`, alpha: d[3] / 255 };
+    const sampleReference = (point: Point) => {
+      const canvas = referenceCanvasRef.current!;
+      const x = Math.max(0, Math.min(PAINT_W - 1, Math.round(point.x)));
+      const y = Math.max(0, Math.min(PAINT_H - 1, Math.round(point.y)));
+      const data = canvas.getContext('2d', { willReadFrequently: true })!.getImageData(x, y, 1, 1).data;
+      if (!propsRef.current.reference || data[3] === 0) return PAPER;
+      return rgbToHex(data[0], data[1], data[2]);
+    };
+
+    const sampleComposite = (point: Point) => {
+      const x = Math.max(0, Math.min(PAINT_W - 1, Math.round(point.x)));
+      const y = Math.max(0, Math.min(PAINT_H - 1, Math.round(point.y)));
+      const ctx = sampleCanvas.getContext('2d', { willReadFrequently: true })!;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = PAPER;
+      ctx.fillRect(0, 0, 1, 1);
+      if (propsRef.current.reference && propsRef.current.referenceVisible) {
+        ctx.globalAlpha = propsRef.current.referenceOpacity / 100;
+        ctx.drawImage(referenceCanvas, x, y, 1, 1, 0, 0, 1, 1);
+      }
+      ctx.globalAlpha = 1;
+      ctx.drawImage(colorCanvas, x, y, 1, 1, 0, 0, 1, 1);
+      const data = ctx.getImageData(0, 0, 1, 1).data;
+      return rgbToHex(data[0], data[1], data[2]);
     };
 
     const notifySampled = (color: string) => {
-      if (color !== lastSampledColorRef.current) {
-        lastSampledColorRef.current = color;
-        propsRef.current.onColorSampled(color);
-      }
+      if (color === lastSampledColorRef.current) return;
+      lastSampledColorRef.current = color;
+      propsRef.current.onColorSampled(color);
     };
 
-    const getTinted = (color: string): HTMLCanvasElement => {
-      let t = tintCacheRef.current.get(color);
-      if (!t) {
-        // Bound the cache so a long session with many sampled colours can't
-        // exhaust memory (each tinted stamp is a 256x256 canvas).
-        if (tintCacheRef.current.size > 64) tintCacheRef.current.clear();
-        t = tintBrush(brushBaseRef.current!, color);
-        tintCacheRef.current.set(color, t);
-      }
-      return t;
+    const getStamp = (stroke: Stroke) => {
+      const stamps = stampBookRef.current[stroke.brushType];
+      return stamps[stroke.seed % stamps.length];
     };
 
-    /** Deposit one rotated, textured stamp onto both canvases. */
-    const paintAt = (
-      x: number,
-      y: number,
-      color: string,
-      opacity: number,
-      angle: number,
-      heightStamp: HTMLCanvasElement,
-    ) => {
-      const cctx = colorCanvas.getContext('2d')!;
-      const hctx = heightCanvas.getContext('2d')!;
-      const tinted = getTinted(color);
-      const size = propsRef.current.brushSize;
-      const half = size / 2;
+    const getTintedStamp = (stroke: Stroke, color: string) => {
+      const stamp = getStamp(stroke);
+      if (stroke.tool === 'eraser') return stamp.color;
+      const key = `${stroke.brushType}:${stroke.seed}:${color}`;
+      const cached = tintCacheRef.current.get(key);
+      if (cached) return cached;
+      if (tintCacheRef.current.size >= 72) tintCacheRef.current.clear();
+      const tinted = tintBrush(stamp.color, color);
+      tintCacheRef.current.set(key, tinted);
+      return tinted;
+    };
 
-      cctx.save();
-      cctx.translate(x, y);
-      cctx.rotate(angle);
-      cctx.globalAlpha = opacity;
-      cctx.drawImage(tinted, -half, -half, size, size);
-      cctx.restore();
+    const getStrokeHeightStamp = (stroke: Stroke) => {
+      const cached = strokeHeightStampsRef.current.get(stroke);
+      if (cached) return cached;
+      const scaled = document.createElement('canvas');
+      scaled.width = scaled.height = 256;
+      const ctx = scaled.getContext('2d')!;
+      ctx.drawImage(getStamp(stroke).height, 0, 0);
+      const amount = Math.round(stroke.thickness * (0.35 + stroke.opacity * 0.65) * 255);
+      const image = ctx.getImageData(0, 0, scaled.width, scaled.height);
+      for (let index = 0; index < image.data.length; index += 4) {
+        image.data[index] = Math.round(image.data[index] * amount / 255);
+        image.data[index + 1] = Math.round(image.data[index + 1] * amount / 255);
+        image.data[index + 2] = Math.round(image.data[index + 2] * amount / 255);
+      }
+      ctx.putImageData(image, 0, 0);
+      strokeHeightStampsRef.current.set(stroke, scaled);
+      return scaled;
+    };
 
-      hctx.save();
-      hctx.translate(x, y);
-      hctx.rotate(angle);
-      hctx.globalCompositeOperation = 'lighter';
-      hctx.globalAlpha = 0.18 * opacity;
-      hctx.drawImage(heightStamp, -half, -half, size, size);
-      hctx.globalCompositeOperation = 'source-over';
-      hctx.restore();
+    const paintAt = (stroke: Stroke, point: StampPoint) => {
+      const stamp = getStamp(stroke);
+      const half = stroke.size / 2;
+      const colorCtx = colorCanvas.getContext('2d')!;
+      colorCtx.save();
+      colorCtx.translate(point.x, point.y);
+      colorCtx.rotate(point.angle);
+      colorCtx.globalAlpha = stroke.opacity;
+      colorCtx.globalCompositeOperation = stroke.tool === 'eraser' ? 'destination-out' : 'source-over';
+      colorCtx.drawImage(getTintedStamp(stroke, point.color), -half, -half, stroke.size, stroke.size);
+      colorCtx.restore();
 
+      const heightCtx = strokeHeightCanvas.getContext('2d')!;
+      heightCtx.save();
+      heightCtx.translate(point.x, point.y);
+      heightCtx.rotate(point.angle);
+      if (stroke.tool === 'eraser') {
+        heightCtx.globalCompositeOperation = 'source-over';
+        heightCtx.globalAlpha = stroke.opacity * 0.92;
+        heightCtx.drawImage(stamp.eraseHeight, -half, -half, stroke.size, stroke.size);
+      } else {
+        // Max blending keeps overlapping stamps inside one stroke smooth.
+        // The completed stroke is added to earlier strokes only once.
+        heightCtx.globalCompositeOperation = 'lighten';
+        heightCtx.globalAlpha = 1;
+        heightCtx.drawImage(getStrokeHeightStamp(stroke), -half, -half, stroke.size, stroke.size);
+      }
+      heightCtx.restore();
+      heightComposeDirtyRef.current = true;
       needsRenderRef.current = true;
     };
 
-    /** Interpolate stamps along a segment. `getColor` supplies the color per stamp. */
-    const strokeSegment = (
-      from: { x: number; y: number },
-      to: { x: number; y: number },
-      opacity: number,
-      getColor: (x: number, y: number) => string,
-      angle: number,
-      heightStamp: HTMLCanvasElement,
-    ) => {
-      const spacing = Math.max(1, propsRef.current.brushSize * 0.15);
-      const dist = Math.hypot(to.x - from.x, to.y - from.y);
-      const steps = Math.max(1, Math.ceil(dist / spacing));
-      for (let i = 1; i <= steps; i++) {
-        const t = i / steps;
-        const x = from.x + (to.x - from.x) * t;
-        const y = from.y + (to.y - from.y) * t;
-        paintAt(x, y, getColor(x, y), opacity, angle, heightStamp);
+    const fillHeight = (canvas: HTMLCanvasElement) => {
+      const ctx = canvas.getContext('2d')!;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, PAINT_W, PAINT_H);
+      ctx.restore();
+    };
+
+    const prepareStrokeHeight = () => {
+      const ctx = strokeHeightCanvas.getContext('2d')!;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
+      ctx.clearRect(0, 0, PAINT_W, PAINT_H);
+      ctx.restore();
+    };
+
+    const composeHeight = () => {
+      const ctx = heightCanvas.getContext('2d')!;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, PAINT_W, PAINT_H);
+      ctx.drawImage(completedHeightCanvas, 0, 0);
+      const current = currentStrokeRef.current;
+      if (current) {
+        ctx.globalCompositeOperation = current.tool === 'eraser' ? 'source-over' : 'lighter';
+        ctx.globalAlpha = current.tool === 'eraser' ? 1 : 0.65;
+        ctx.drawImage(strokeHeightCanvas, 0, 0);
       }
+      ctx.restore();
+      needsRenderRef.current = true;
     };
 
-    const beginStrokeAt = (
-      p: { x: number; y: number },
-      color: string,
-      opacity: number,
-      live: boolean,
-    ) => {
-      drawingRef.current = true;
-      lastPosRef.current = p;
-      const heightStamp = heightStampsRef.current[
-        Math.floor(Math.random() * heightStampsRef.current.length)
-      ];
-      currentStrokeRef.current = {
-        opacity,
-        angle: 0,
-        heightStamp: heightStampsRef.current.indexOf(heightStamp),
-        points: [{ x: p.x, y: p.y, color }],
-      };
-      paintAt(p.x, p.y, color, opacity, 0, heightStamp);
-      if (live) showRing(p.x, p.y);
+    const commitStrokeHeight = (stroke: Stroke) => {
+      const ctx = completedHeightCanvas.getContext('2d')!;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = stroke.tool === 'eraser' ? 'source-over' : 'lighter';
+      ctx.globalAlpha = stroke.tool === 'eraser' ? 1 : 0.65;
+      ctx.drawImage(strokeHeightCanvas, 0, 0);
+      ctx.restore();
     };
 
-    const extendStrokeAt = (p: { x: number; y: number }) => {
-      const cur = currentStrokeRef.current;
-      if (!cur) return;
-      const last = lastPosRef.current;
-      const live = propsRef.current.sampleMode === 'timer';
-
-      if (last) {
-        const angle = Math.atan2(p.y - last.y, p.x - last.x);
-        cur.angle = angle;
-        const heightStamp = heightStampsRef.current[cur.heightStamp];
-        // Timer mode re-samples the colour under the cursor so the stroke can
-        // change colour as you paint. Instant mode keeps the stroke colour.
-        const getColor = live
-          ? (x: number, y: number) => sampleColor(x, y).color
-          : () => cur.points[0].color;
-        strokeSegment(last, p, cur.opacity, getColor, angle, heightStamp);
-        if (live) {
-          const sc = sampleColor(p.x, p.y);
-          notifySampled(sc.color);
-        }
-      }
-      lastPosRef.current = p;
-      const pointColor = live
-        ? sampleColor(p.x, p.y).color
-        : cur.points[0].color;
-      cur.points.push({ x: p.x, y: p.y, color: pointColor });
+    const flushHeight = () => {
+      if (!heightComposeDirtyRef.current) return;
+      composeHeight();
+      heightComposeDirtyRef.current = false;
     };
 
-    const endStroke = () => {
-      if (currentStrokeRef.current) {
-        if (presentRef.current < strokesRef.current.length - 1) {
-          strokesRef.current = strokesRef.current.slice(0, presentRef.current + 1);
-        }
-        strokesRef.current.push(currentStrokeRef.current);
-        presentRef.current = strokesRef.current.length - 1;
-        currentStrokeRef.current = null;
-      }
-      drawingRef.current = false;
-      lastPosRef.current = null;
-      notifyHistory();
-    };
-
-    const showRing = (cx: number, cy: number) => {
-      const ring = ringElRef.current!;
-      const rect = renderer.domElement.getBoundingClientRect();
-      // cx/cy are canvas coords; convert back to client coords for the ring.
-      const clientX = (cx / PAINT_W) * rect.width + rect.left;
-      const clientY = ((1 - cy / PAINT_H) * rect.height) + rect.top;
-      ring.style.display = 'block';
-      ring.style.left = `${clientX - rect.left}px`;
-      ring.style.top = `${clientY - rect.top}px`;
-      ring.style.animationDuration = `${propsRef.current.timerDuration}ms`;
-      ring.classList.remove('ring-fill');
-      void ring.offsetWidth; // reflow to restart animation
-      ring.classList.add('ring-fill');
-    };
-
-    const moveRing = (clientX: number, clientY: number) => {
-      const ring = ringElRef.current!;
-      const rect = renderer.domElement.getBoundingClientRect();
-      ring.style.display = 'block';
-      ring.style.left = `${clientX - rect.left}px`;
-      ring.style.top = `${clientY - rect.top}px`;
-    };
-
-    const hideRing = () => {
-      if (ringElRef.current) ringElRef.current.style.display = 'none';
+    const clearPaint = () => {
+      colorCanvas.getContext('2d')!.clearRect(0, 0, PAINT_W, PAINT_H);
+      fillHeight(heightCanvas);
+      fillHeight(completedHeightCanvas);
+      prepareStrokeHeight();
+      heightComposeDirtyRef.current = false;
+      needsRenderRef.current = true;
     };
 
     const notifyHistory = () => {
-      propsRef.current.onHistoryChange?.(
+      propsRef.current.onHistoryChange(
         presentRef.current >= 0,
         presentRef.current < strokesRef.current.length - 1,
       );
     };
 
-    // ---------- repaint / export ----------
     const repaintAll = () => {
-      colorCanvas.getContext('2d')!.clearRect(0, 0, PAINT_W, PAINT_H);
-      heightCanvas.getContext('2d')!.clearRect(0, 0, PAINT_W, PAINT_H);
-      for (let i = 0; i <= presentRef.current; i++) {
-        const s = strokesRef.current[i];
-        const heightStamp = heightStampsRef.current[s.heightStamp] ?? heightStampsRef.current[0];
-        for (let j = 0; j < s.points.length; j++) {
-          if (j === 0) {
-            paintAt(s.points[0].x, s.points[0].y, s.points[0].color, s.opacity, 0, heightStamp);
-          } else {
-            const from = s.points[j - 1];
-            const to = s.points[j];
-            const angle = Math.atan2(to.y - from.y, to.x - from.x);
-            strokeSegment(from, to, s.opacity, () => to.color, angle, heightStamp);
-          }
-        }
+      clearPaint();
+      for (let index = 0; index <= presentRef.current; index++) {
+        const stroke = strokesRef.current[index];
+        prepareStrokeHeight();
+        stroke.points.forEach((point) => paintAt(stroke, point));
+        commitStrokeHeight(stroke);
       }
+      prepareStrokeHeight();
+      composeHeight();
+      heightComposeDirtyRef.current = false;
       needsRenderRef.current = true;
     };
 
-    const exportPNG = (): Promise<Blob> => {
-      // Temporarily frame the camera exactly on the plane for a 1:1 export.
-      const saved = { left: camera.left, right: camera.right, top: camera.top, bottom: camera.bottom };
-      camera.left = -ASPECT;
-      camera.right = ASPECT;
-      camera.top = 1;
-      camera.bottom = -1;
-      camera.updateProjectionMatrix();
-
-      const rt = new THREE.WebGLRenderTarget(PAINT_W, PAINT_H, { colorSpace: THREE.SRGBColorSpace });
-      renderer.setRenderTarget(rt);
-      renderer.render(scene, camera);
-      const buf = new Uint8Array(PAINT_W * PAINT_H * 4);
-      renderer.readRenderTargetPixels(rt, 0, 0, PAINT_W, PAINT_H, buf);
-      renderer.setRenderTarget(null);
-      rt.dispose();
-
-      camera.left = saved.left;
-      camera.right = saved.right;
-      camera.top = saved.top;
-      camera.bottom = saved.bottom;
-      camera.updateProjectionMatrix();
-
-      // readRenderTargetPixels is bottom-up; flip into a normal image.
-      const out = document.createElement('canvas');
-      out.width = PAINT_W;
-      out.height = PAINT_H;
-      const ctx = out.getContext('2d')!;
-      const imgData = ctx.createImageData(PAINT_W, PAINT_H);
-      for (let y = 0; y < PAINT_H; y++) {
-        const src = ((PAINT_H - 1 - y) * PAINT_W) * 4;
-        const dst = y * PAINT_W * 4;
-        imgData.data.set(buf.subarray(src, src + PAINT_W * 4), dst);
+    const resolveStrokeColor = (stroke: Stroke, point: Point) => {
+      if (stroke.tool === 'eraser') return stroke.color;
+      if (propsRef.current.autoSample && propsRef.current.reference && propsRef.current.referenceVisible) {
+        const sampled = sampleReference(point);
+        notifySampled(sampled);
+        return sampled;
       }
-      ctx.putImageData(imgData, 0, 0);
-      return new Promise((resolve, reject) =>
-        out.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/png'),
-      );
+      return stroke.color;
     };
 
-    // ---------- pointer handlers ----------
-    const el = renderer.domElement;
+    const beginStroke = (point: Point) => {
+      const current = propsRef.current;
+      if (current.tool !== 'brush' && current.tool !== 'knife' && current.tool !== 'eraser') return;
+      const stroke: Stroke = {
+        tool: current.tool,
+        brushType: current.tool === 'knife' ? 'knife' : current.brushType,
+        color: current.color,
+        size: current.size,
+        opacity: current.opacity / 100,
+        thickness: current.thickness / 100,
+        seed: Math.floor(Math.random() * SEEDS_PER_BRUSH),
+        points: [],
+      };
+      currentStrokeRef.current = stroke;
+      prepareStrokeHeight();
+      drawingRef.current = true;
+      lastPositionRef.current = point;
+      const stampedPoint = { ...point, color: resolveStrokeColor(stroke, point), angle: 0 };
+      stroke.points.push(stampedPoint);
+      paintAt(stroke, stampedPoint);
+      propsRef.current.onDrawingChange(true);
+    };
 
-    const handlePointerDown = (e: PointerEvent) => {
-      el.setPointerCapture(e.pointerId);
-      const p = pointerToCanvas(e.clientX, e.clientY);
-      if (!p) return;
-      const mode = propsRef.current.mode;
-      const sampleMode = propsRef.current.sampleMode;
+    const extendStroke = (point: Point) => {
+      const stroke = currentStrokeRef.current;
+      const from = lastPositionRef.current;
+      if (!stroke || !from) return;
+      const distance = Math.hypot(point.x - from.x, point.y - from.y);
+      if (distance < 0.65) return;
+      const spacing = Math.max(1, stroke.size * (stroke.brushType === 'knife' ? 0.09 : 0.055));
+      const steps = Math.max(1, Math.ceil(distance / spacing));
+      const angle = Math.atan2(point.y - from.y, point.x - from.x);
 
-      if (mode === 'casual') {
-        beginStrokeAt(p, propsRef.current.brushColor, propsRef.current.brushOpacity, false);
+      for (let index = 1; index <= steps; index++) {
+        const t = index / steps;
+        const stampedPoint: StampPoint = {
+          x: from.x + (point.x - from.x) * t,
+          y: from.y + (point.y - from.y) * t,
+          color: stroke.color,
+          angle,
+        };
+        stampedPoint.color = resolveStrokeColor(stroke, stampedPoint);
+        stroke.points.push(stampedPoint);
+        paintAt(stroke, stampedPoint);
+      }
+      lastPositionRef.current = point;
+    };
+
+    const endStroke = () => {
+      const stroke = currentStrokeRef.current;
+      if (stroke && stroke.points.length) {
+        strokesRef.current = strokesRef.current.slice(0, presentRef.current + 1);
+        strokesRef.current.push(stroke);
+        presentRef.current = strokesRef.current.length - 1;
+        commitStrokeHeight(stroke);
+      }
+      currentStrokeRef.current = null;
+      prepareStrokeHeight();
+      heightComposeDirtyRef.current = true;
+      flushHeight();
+      drawingRef.current = false;
+      activePointerRef.current = null;
+      lastPositionRef.current = null;
+      propsRef.current.onDrawingChange(false);
+      notifyHistory();
+    };
+
+    const updateCursor = (event: PointerEvent) => {
+      const current = propsRef.current;
+      const isBrush = current.tool === 'brush' || current.tool === 'knife' || current.tool === 'eraser';
+      if (!isBrush) {
+        cursor.style.display = 'none';
+        return;
+      }
+      const containerRect = container.getBoundingClientRect();
+      const canvasRect = renderer.domElement.getBoundingClientRect();
+      const diameter = Math.max(7, (current.size / PAINT_W) * canvasRect.width * camera.zoom);
+      cursor.style.display = 'block';
+      cursor.style.width = `${diameter}px`;
+      cursor.style.height = `${diameter}px`;
+      cursor.style.left = `${event.clientX - containerRect.left}px`;
+      cursor.style.top = `${event.clientY - containerRect.top}px`;
+      cursor.style.borderStyle = current.tool === 'eraser' ? 'dashed' : 'solid';
+    };
+
+    const updateNativeCursor = () => {
+      const tool = propsRef.current.tool;
+      renderer.domElement.style.cursor = tool === 'hand'
+        ? panRef.current ? 'grabbing' : 'grab'
+        : tool === 'dropper'
+          ? 'crosshair'
+          : 'none';
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.button !== 0) return;
+      const tool = propsRef.current.tool;
+      const point = pointerToCanvas(event.clientX, event.clientY);
+      if (!point && tool !== 'hand') return;
+      event.preventDefault();
+      updateCursor(event);
+
+      if (tool === 'hand') {
+        renderer.domElement.setPointerCapture(event.pointerId);
+        panRef.current = {
+          pointerId: event.pointerId,
+          x: event.clientX,
+          y: event.clientY,
+          cameraX: camera.position.x,
+          cameraY: camera.position.y,
+        };
+        updateNativeCursor();
         return;
       }
 
-      if (sampleMode === 'instant') {
-        // Auto-pick the exact background colour at the stroke start; fixed for
-        // the whole stroke.
-        const sc = sampleColor(p.x, p.y);
-        notifySampled(sc.color);
-        beginStrokeAt(p, sc.color, propsRef.current.brushOpacity * sc.alpha, false);
-      } else {
-        // Timer mode: sample live so the colour changes during the stroke.
-        const sc = sampleColor(p.x, p.y);
-        notifySampled(sc.color);
-        beginStrokeAt(p, sc.color, propsRef.current.brushOpacity * sc.alpha, true);
+      if (!point) return;
+      if (tool === 'dropper' || event.altKey) {
+        const color = sampleComposite(point);
+        notifySampled(color);
+        propsRef.current.onNotice(`Sampled ${color.toUpperCase()}`);
+        return;
+      }
+
+      renderer.domElement.setPointerCapture(event.pointerId);
+      activePointerRef.current = event.pointerId;
+      beginStroke(point);
+    };
+
+    const handlePointerMove = (event: PointerEvent) => {
+      updateCursor(event);
+      const pan = panRef.current;
+      if (pan && pan.pointerId === event.pointerId) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        const worldPerPixel = (camera.top - camera.bottom) / rect.height / camera.zoom;
+        camera.position.x = pan.cameraX - (event.clientX - pan.x) * worldPerPixel;
+        camera.position.y = pan.cameraY + (event.clientY - pan.y) * worldPerPixel;
+        camera.lookAt(camera.position.x, camera.position.y, 0);
+        camera.updateMatrixWorld();
+        needsRenderRef.current = true;
+        return;
+      }
+      if (!drawingRef.current || activePointerRef.current !== event.pointerId) return;
+      const coalesced = event.getCoalescedEvents?.() ?? [];
+      const events = coalesced.length ? coalesced : [event];
+      events.forEach((item) => {
+        const point = pointerToCanvas(item.clientX, item.clientY);
+        if (point) extendStroke(point);
+      });
+    };
+
+    const handlePointerUp = (event: PointerEvent) => {
+      if (panRef.current?.pointerId === event.pointerId) {
+        panRef.current = null;
+        updateNativeCursor();
+      }
+      if (drawingRef.current && activePointerRef.current === event.pointerId) endStroke();
+      if (renderer.domElement.hasPointerCapture(event.pointerId)) {
+        renderer.domElement.releasePointerCapture(event.pointerId);
       }
     };
 
-    const handlePointerMove = (e: PointerEvent) => {
-      if (drawingRef.current) {
-        const p = pointerToCanvas(e.clientX, e.clientY);
-        if (p) extendStrokeAt(p);
-        if (propsRef.current.sampleMode === 'timer') moveRing(e.clientX, e.clientY);
-      }
+    const handlePointerLeave = () => {
+      if (!drawingRef.current && !panRef.current) cursor.style.display = 'none';
     };
 
-    const handlePointerUp = () => {
-      hideRing();
-      if (drawingRef.current) endStroke();
+    const handleWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      const next = Math.max(0.5, Math.min(3, propsRef.current.zoom + (event.deltaY > 0 ? -0.1 : 0.1)));
+      propsRef.current.onZoomChange(Number(next.toFixed(1)));
     };
 
-    el.addEventListener('pointerdown', handlePointerDown);
-    el.addEventListener('pointermove', handlePointerMove);
-    el.addEventListener('pointerup', handlePointerUp);
-    el.addEventListener('pointercancel', handlePointerUp);
+    const canvasElement = renderer.domElement;
+    canvasElement.addEventListener('pointerdown', handlePointerDown);
+    canvasElement.addEventListener('pointermove', handlePointerMove);
+    canvasElement.addEventListener('pointerup', handlePointerUp);
+    canvasElement.addEventListener('pointercancel', handlePointerUp);
+    canvasElement.addEventListener('pointerleave', handlePointerLeave);
+    canvasElement.addEventListener('wheel', handleWheel, { passive: false });
+    updateNativeCursor();
 
-    // ---------- resize ----------
-    const ro = new ResizeObserver(() => {
-      const w = container.clientWidth;
-      const h = container.clientHeight;
-      if (w === 0 || h === 0) return;
-      renderer.setSize(w, h);
-      const contAspect = w / h;
-      if (contAspect > ASPECT) {
-        camera.left = -contAspect;
-        camera.right = contAspect;
-        camera.top = 1;
-        camera.bottom = -1;
-      } else {
-        const s = 1 / contAspect;
-        camera.left = -ASPECT * s;
-        camera.right = ASPECT * s;
-        camera.top = 1 * s;
-        camera.bottom = -1 * s;
-      }
-      camera.updateProjectionMatrix();
+    const resizeObserver = new ResizeObserver(() => {
+      const width = container.clientWidth;
+      const height = container.clientHeight;
+      if (!width || !height) return;
+      const padding = width < 640 || height < 480 ? 24 : 52;
+      const availableWidth = Math.max(32, width - padding * 2);
+      const availableHeight = Math.max(32, height - padding * 2);
+      const displayWidth = Math.min(availableWidth, availableHeight * ASPECT);
+      const displayHeight = displayWidth / ASPECT;
+      renderer.setSize(Math.round(displayWidth), Math.round(displayHeight), false);
+      canvasElement.style.width = `${displayWidth}px`;
+      canvasElement.style.height = `${displayHeight}px`;
       needsRenderRef.current = true;
     });
-    ro.observe(container);
+    resizeObserver.observe(container);
 
-    // ---------- render loop (on-demand) ----------
-    let rafId = 0;
-    const tick = () => {
+    let animationFrame = 0;
+    const render = () => {
+      flushHeight();
       if (needsRenderRef.current) {
-        colorTex.needsUpdate = true;
-        heightTex.needsUpdate = true;
+        colorTexture.needsUpdate = true;
+        heightTexture.needsUpdate = true;
         renderer.render(scene, camera);
         needsRenderRef.current = false;
       }
-      rafId = requestAnimationFrame(tick);
+      animationFrame = requestAnimationFrame(render);
     };
-    tick();
+    render();
 
-    // ---------- imperative API ----------
+    const resetCamera = () => {
+      camera.zoom = 1;
+      camera.position.set(0, 0, 2);
+      camera.lookAt(0, 0, 0);
+      camera.updateProjectionMatrix();
+      camera.updateMatrixWorld();
+      needsRenderRef.current = true;
+    };
+
+    const exportPNG = async (): Promise<Blob> => {
+      flushHeight();
+      const savedZoom = camera.zoom;
+      const savedPosition = camera.position.clone();
+      const savedQuaternion = camera.quaternion.clone();
+      const savedPaintVisibility = paintMesh.visible;
+      const savedTarget = renderer.getRenderTarget();
+      camera.zoom = 1;
+      camera.position.set(0, 0, 2);
+      camera.lookAt(0, 0, 0);
+      camera.updateProjectionMatrix();
+      camera.updateMatrixWorld();
+      paintMesh.visible = true;
+
+      const target = new THREE.WebGLRenderTarget(PAINT_W, PAINT_H, {
+        colorSpace: THREE.SRGBColorSpace,
+      });
+      const pixels = new Uint8Array(PAINT_W * PAINT_H * 4);
+      try {
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        renderer.readRenderTargetPixels(target, 0, 0, PAINT_W, PAINT_H, pixels);
+      } finally {
+        renderer.setRenderTarget(savedTarget);
+        target.dispose();
+        camera.zoom = savedZoom;
+        camera.position.copy(savedPosition);
+        camera.quaternion.copy(savedQuaternion);
+        camera.updateProjectionMatrix();
+        camera.updateMatrixWorld();
+        paintMesh.visible = savedPaintVisibility;
+        needsRenderRef.current = true;
+      }
+
+      const output = document.createElement('canvas');
+      output.width = PAINT_W;
+      output.height = PAINT_H;
+      const ctx = output.getContext('2d')!;
+      const imageData = ctx.createImageData(PAINT_W, PAINT_H);
+      for (let y = 0; y < PAINT_H; y++) {
+        const source = (PAINT_H - 1 - y) * PAINT_W * 4;
+        imageData.data.set(pixels.subarray(source, source + PAINT_W * 4), y * PAINT_W * 4);
+      }
+      ctx.putImageData(imageData, 0, 0);
+      return new Promise((resolve, reject) => {
+        output.toBlob((blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error('The browser could not create a PNG.'));
+        }, 'image/png');
+      });
+    };
+
     apiRef.current = {
-      setImage: (img: HTMLImageElement) => {
-        imageRef.current = img;
-        drawImageLetterbox(bgCanvas.getContext('2d', { willReadFrequently: true })!, img);
-        bgTex.needsUpdate = true;
+      setReference: (reference) => {
+        drawImageContain(referenceCanvas, reference?.image ?? null);
+        referenceTexture.needsUpdate = true;
+        referenceMesh.visible = Boolean(reference) && propsRef.current.referenceVisible;
         needsRenderRef.current = true;
       },
       exportPNG,
       undo: () => {
-        if (presentRef.current < 0) return;
-        presentRef.current--;
+        if (drawingRef.current || presentRef.current < 0) return;
+        presentRef.current -= 1;
         repaintAll();
         notifyHistory();
       },
       redo: () => {
-        if (presentRef.current >= strokesRef.current.length - 1) return;
-        presentRef.current++;
+        if (drawingRef.current || presentRef.current >= strokesRef.current.length - 1) return;
+        presentRef.current += 1;
         repaintAll();
         notifyHistory();
       },
@@ -570,70 +771,91 @@ const ImpastoCanvas = forwardRef<ImpastoHandle, ImpastoProps>((props, ref) => {
         strokesRef.current = [];
         presentRef.current = -1;
         currentStrokeRef.current = null;
-        colorCanvas.getContext('2d')!.clearRect(0, 0, PAINT_W, PAINT_H);
-        heightCanvas.getContext('2d')!.clearRect(0, 0, PAINT_W, PAINT_H);
-        needsRenderRef.current = true;
+        drawingRef.current = false;
+        clearPaint();
         notifyHistory();
+        propsRef.current.onDrawingChange(false);
+      },
+      resetView: () => {
+        resetCamera();
+        propsRef.current.onZoomChange(1);
       },
     };
 
     return () => {
-      cancelAnimationFrame(rafId);
-      ro.disconnect();
-      el.removeEventListener('pointerdown', handlePointerDown);
-      el.removeEventListener('pointermove', handlePointerMove);
-      el.removeEventListener('pointerup', handlePointerUp);
-      el.removeEventListener('pointercancel', handlePointerUp);
-      hideRing();
+      cancelAnimationFrame(animationFrame);
+      resizeObserver.disconnect();
+      canvasElement.removeEventListener('pointerdown', handlePointerDown);
+      canvasElement.removeEventListener('pointermove', handlePointerMove);
+      canvasElement.removeEventListener('pointerup', handlePointerUp);
+      canvasElement.removeEventListener('pointercancel', handlePointerUp);
+      canvasElement.removeEventListener('pointerleave', handlePointerLeave);
+      canvasElement.removeEventListener('wheel', handleWheel);
+      cursor.remove();
+      canvasElement.remove();
+      tintCacheRef.current.clear();
+      referenceTexture.dispose();
+      colorTexture.dispose();
+      heightTexture.dispose();
+      planeGeometry.dispose();
+      paperMaterial.dispose();
+      referenceMaterial.dispose();
+      paintMaterial.dispose();
       renderer.dispose();
-      if (el.parentElement) el.parentElement.removeChild(el);
-      if (ring.parentElement) ring.parentElement.removeChild(ring);
       apiRef.current = null;
+      rendererRef.current = null;
     };
   }, []);
 
-  // ---------- external effects ----------
   useEffect(() => {
-    if (bgMeshRef.current) {
-      (bgMeshRef.current.material as THREE.MeshBasicMaterial).opacity = props.bgOpacity;
-      needsRenderRef.current = true;
-    }
-  }, [props.bgOpacity]);
+    apiRef.current?.setReference(props.reference);
+  }, [props.reference]);
 
-  // Redraw the background when mode changes: casual -> white paper; reference
-  // -> the loaded image (if any).
   useEffect(() => {
-    const bgCanvas = bgCanvasRef.current;
-    const bgTex = bgTexRef.current;
-    if (!bgCanvas || !bgTex) return;
-    const ctx = bgCanvas.getContext('2d', { willReadFrequently: true })!;
-    if (props.mode === 'casual') {
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, PAINT_W, PAINT_H);
-    } else if (imageRef.current) {
-      drawImageLetterbox(ctx, imageRef.current);
-    }
-    bgTex.needsUpdate = true;
+    const mesh = referenceMeshRef.current;
+    if (!mesh) return;
+    const material = mesh.material as THREE.MeshBasicMaterial;
+    material.opacity = props.referenceOpacity / 100;
+    mesh.visible = Boolean(props.reference) && props.referenceVisible;
     needsRenderRef.current = true;
-  }, [props.mode]);
+  }, [props.reference, props.referenceOpacity, props.referenceVisible]);
 
-  useImperativeHandle(
-    ref,
-    () => ({
-      setImage: (img: HTMLImageElement) => apiRef.current?.setImage(img),
-      exportPNG: () => apiRef.current?.exportPNG() ?? Promise.resolve(new Blob()),
-      undo: () => {
-        apiRef.current?.undo();
-      },
-      redo: () => {
-        apiRef.current?.redo();
-      },
-      clear: () => {
-        apiRef.current?.clear();
-      },
-    }),
-    [],
-  );
+  useEffect(() => {
+    if (paintMeshRef.current) paintMeshRef.current.visible = !props.comparing;
+    needsRenderRef.current = true;
+  }, [props.comparing]);
+
+  useEffect(() => {
+    if (paintMaterialRef.current) {
+      paintMaterialRef.current.uniforms.uSpecStrength.value = props.wetSheen ? 0.42 : 0;
+    }
+    needsRenderRef.current = true;
+  }, [props.wetSheen]);
+
+  useEffect(() => {
+    const camera = cameraRef.current;
+    if (!camera) return;
+    camera.zoom = props.zoom;
+    camera.updateProjectionMatrix();
+    needsRenderRef.current = true;
+  }, [props.zoom]);
+
+  useEffect(() => {
+    const canvas = rendererRef.current?.domElement;
+    if (!canvas) return;
+    canvas.style.cursor = props.tool === 'hand' ? 'grab' : props.tool === 'dropper' ? 'crosshair' : 'none';
+    if (props.tool === 'hand' || props.tool === 'dropper') {
+      if (cursorRef.current) cursorRef.current.style.display = 'none';
+    }
+  }, [props.tool]);
+
+  useImperativeHandle(ref, () => ({
+    exportPNG: () => apiRef.current?.exportPNG() ?? Promise.reject(new Error('Canvas is still getting ready.')),
+    undo: () => apiRef.current?.undo(),
+    redo: () => apiRef.current?.redo(),
+    clear: () => apiRef.current?.clear(),
+    resetView: () => apiRef.current?.resetView(),
+  }), []);
 
   return <div ref={containerRef} className="impasto-container" />;
 });

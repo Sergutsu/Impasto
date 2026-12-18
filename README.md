@@ -1,108 +1,81 @@
-# Impasto — Tactile Oil‑Painting Web App
+# Impasto — tactile oil painting in your browser
 
-Paint over a reference image (or on a blank canvas) with brush strokes that
-render with real **3D impasto** relief — visible thickness, ridge highlights,
-bristle grooves and a wet‑oil specular sheen — then export a flattened PNG.
+Impasto is a complete, responsive oil-painting studio built with **React, TypeScript, Vite, and Three.js**. Paint over a reference or on warm blank paper with textured brushes, a palette knife, and a soft eraser. A custom WebGL shader turns a paint-height field into tactile ridges, grooves, and wet-oil highlights.
 
-Built with **Vite + React + TypeScript + Three.js (WebGL)**.
+The interface is a quiet, editorial workspace: essential tools and an earthy palette on the left, the canvas in the center, and live brush/reference controls on the right. A built-in citrus still life makes the studio useful immediately.
 
 ## Features
 
-- **Import** an image (file picker) or **paste** from the clipboard (Ctrl/⌘+V).
-  It appears as a locked **Background Layer** with adjustable opacity.
-- **Reference‑guided painting** — a transparent **Painting Layer** sits on top.
-  By default the brush colour is **auto‑sampled from the background** at the
-  cursor, so you start painting with the exact underlying colour.
-- **Two sampling modes** — `Instant` (sample once at the stroke start) and
-  `Timer` (hold to charge, then sample the colour under the cursor).
-- **Casual mode** — hides the background and disables sampling for free painting
-  on a blank white canvas with a colour picker. The painting shader is identical.
-- **Heavy impasto strokes** — every stroke is deposited as a soft bristle stamp
-  and lit in a custom shader using a height field → normal → raking light +
-  specular. Ridges are bright, grooves are dark.
-- **Undo / Redo** via a stroke‑parameter history (no pixel snapshots).
-- **Brush size & opacity** sliders, plus reference‑opacity control.
-- **Export PNG** — flattens the visible layers (background + painting, at the
-  current reference opacity) at full painting resolution and downloads.
-- **Desktop + touch** via Pointer Events (pointer capture + `touch-action:none`).
+- **Five real tools** — oil brush (`B`), palette knife (`K`), eraser (`E`), color dropper (`I`), and pan (`H`).
+- **Three brush shapes** — flat, round, and fan, plus a dedicated palette-knife stamp.
+- **Tactile paint controls** — size, paint flow, impasto thickness, and wet sheen.
+- **Stroke-safe history** — every stroke stores its own settings and stamp points, so undo/redo does not change earlier strokes when you adjust the brush.
+- **Smooth relief compositing** — stamps within a stroke are merged before that stroke builds on earlier paint, avoiding artificial beads and crosshatch artifacts.
+- **Reference workflow** — upload an image, paste from the clipboard (`Ctrl/⌘+V`), adjust opacity, hide/show it, hold **Compare**, or sample its colors while painting.
+- **Color tools** — custom color input, curated palette, Alt-click sampling, and composite-canvas dropper.
+- **Canvas navigation** — zoom buttons, `Ctrl/⌘ + scroll`, pan, and one-click fit/center.
+- **Full-resolution export** — download a correctly oriented **2048 × 1152 PNG**, named after the artwork title (`Ctrl/⌘+S`).
+- **Responsive and accessible** — touch-friendly pointer input, mobile color controls, keyboard shortcuts, focus-trapped dialogs, and reduced-motion support.
+- **Private by design** — images and artwork never leave the browser. There is no account, backend, analytics, or upload service.
 
-## How the impasto works
+Artwork is **session-based**, not automatically persisted. Export a PNG to keep your work; reloading starts a fresh studio session.
 
-The scene has two `THREE.Mesh` planes:
+## Run locally
 
-- **Background** — `MeshBasicMaterial` with the imported image (letterboxed onto
-  a white canvas) as a `CanvasTexture`. Not affected by impasto lighting.
-- **Painting** — a custom `ShaderMaterial` backed by two offscreen
-  `CanvasTexture`s:
-  - a **colour canvas** (RGBA paint), and
-  - a **height canvas** (grayscale; white = thick paint).
-
-As you drag, the engine deposits soft brush **stamps** onto *both* canvases.
-The colour canvas uses `source-over` blending; the height canvas uses
-additive (`lighter`) blending so overlapping strokes build up ridges.
-
-The fragment shader reconstructs a surface normal from the height field via a
-finite‑difference gradient, then lights it:
-
-```glsl
-vec3 N = normalize(vec3(-hx * bump, -hy * bump, 1.0));
-float diff = max(dot(N, lightDir), 0.0);
-// raking diffuse + ambient, plus a warm specular sheen
-float spec = pow(max(dot(N, halfVector), 0.0), shininess);
-```
-
-This produces bright ridges where the surface faces the raking light, dark
-grooves in the bristle indentations, and a specular sheen on the wet paint.
-
-Pointer → canvas coordinates are resolved by **raycasting** against the paint
-plane, so the mapping stays correct even when the plane is letterboxed into
-the viewport — this is what makes colour sampling accurate.
-
-## Project structure
-
-```
-src/
-  main.tsx                 React entry
-  App.tsx                 UI state, upload/paste, export, undo/redo wiring
-  App.css                 App styling
-  lib/
-    shaders.ts            Vertex + fragment shaders
-    brushes.ts            Procedural brush / height stamps + tinting
-  components/
-    ImpastoCanvas.tsx     Three.js scene, painting engine, pointer handling, export
-    Toolbar.tsx           Controls
-test/
-  shader-check.mjs        Validates the GLSL (glslang WASM)
-```
-
-## Develop
+Requires Node.js 20+ and a browser with **WebGL 2**.
 
 ```bash
-npm install
-npm run dev            # dev server with HMR
-npm run build          # type-check + production build to dist/
-npm run preview        # serve the built app
-npm run check:shaders  # validate the GLSL shaders
+npm ci
+npm run dev
+```
+
+Vite listens on `0.0.0.0`, so the same command works locally and in a proxied development preview.
+
+```bash
+npm run typecheck     # TypeScript only
+npm run check:shaders # Compile the actual application GLSL with glslang WASM
+npm test              # Typecheck + shader validation
+npm run build         # Typecheck + optimized production build in dist/
+npm run preview       # Serve the production build
 ```
 
 ## Deploy to GitHub Pages
 
-A workflow at `.github/workflows/deploy.yml` builds and deploys `dist/` to
-Pages on every push to `main`.
+The repository includes `.github/workflows/deploy.yml`. It runs tests, builds `dist/`, and publishes the artifact with the official GitHub Pages actions. Pushes to `main` deploy automatically; **Workflow dispatch** allows a manual deployment from another branch.
 
-1. Push to `main`.
-2. In the repo **Settings → Pages → Build and deployment**, set the source to
-   the **GitHub Actions** runner.
-3. The site is published at `https://<user>.github.io/<repo>/`.
+1. In **Repository → Settings → Pages → Build and deployment**, select **GitHub Actions** as the source. (The API equivalent is a Pages site with `build_type: workflow`.)
+2. Push to `main`, or open **Actions → Deploy to GitHub Pages → Run workflow** and choose the branch to publish.
+3. The site is available at `https://<owner>.github.io/<repository>/`.
 
-`vite.config.ts` uses `base: './'` so the built assets use relative paths and
-work from any subpath.
+`vite.config.ts` uses `base: './'`; scripts, fonts, the favicon, and the built-in reference image therefore work from a GitHub Pages subpath without a router or server rewrites. The dev and preview servers allow the sandbox's `.e2b.app` preview hosts.
 
-## Notes
+## Project structure
 
-- Strokes are stored as parameters (colour, opacity, sampled point list) and
-  re‑deposited on undo/redo, so history stays small and resolution‑independent.
-- The painting canvas is 2048 × 1152 (16:9) to keep the height field detailed
-  while staying responsive.
-- Export uses a `WebGLRenderTarget` + `readRenderTargetPixels` (no
-  `preserveDrawingBuffer` needed) and flips the rows for a correct PNG.
+```text
+src/
+  App.tsx                    Studio state, upload/paste, shortcuts, export, dialogs
+  App.css                    Responsive editorial UI and animation
+  types.ts                   Shared tool, brush, and reference types
+  components/
+    ImpastoCanvas.tsx        WebGL scene, stroke engine, history, navigation, export
+    Toolbar.tsx              Tool and color sidebar
+    BrushPanel.tsx           Live preview, brush settings, reference controls
+    Modal.tsx                Accessible dialog primitive
+  lib/
+    brushes.ts               Procedural color, height, and eraser stamps
+    shaders.ts               Height-field lighting and wet-sheen GLSL
+  main.tsx                   React entry and locally bundled fonts
+public/
+  favicon.svg
+  images/studio-still-life.jpg  Built-in reference artwork
+test/
+  shader-check.mjs           Validates the actual shader source with glslang
+```
+
+## How the impasto works
+
+The scene contains a paper plane, an optional reference plane, and a transparent painting plane. Color is deposited into a 2D canvas while a matched height canvas records paint relief. The fragment shader samples neighboring heights, reconstructs a surface normal, and applies directional diffuse light, ridge shading, and a Blinn–Phong wet sheen.
+
+Each active stroke has its own height surface. Overlapping stamps use max blending inside that surface; the finished stroke is composited into the accumulated height field once. This gives smooth strokes while still allowing separate layers of paint to build thickness. Erasing participates in the same stroke-history model.
+
+Pointer coordinates are raycast onto the paint plane, so sampling and painting remain aligned during zoom and pan. Export temporarily fits the camera to the full paint plane, reads a WebGL render target, flips its rows, and creates a PNG—without requiring `preserveDrawingBuffer`.
